@@ -122,17 +122,11 @@ func getRuntimeConfigLayer0() (map[string]interface{}, error) {
 		return nil, err
 	}
 
-	setNoExtensionLookupByName, err := env.TruthyOrElse("ENVOY_NO_EXTENSION_LOOKUP_BY_NAME", true)
-	if err != nil {
-		return nil, err
-	}
-
-	setUseHttpClientToFetchAwsCredentials, err := env.TruthyOrElse("ENVOY_USE_HTTP_CLIENT_TO_FETCH_AWS_CREDENTIALS", config.ENVOY_USE_HTTP_CLIENT_TO_FETCH_AWS_CREDENTIALS_DEFAULT)
-	if err != nil {
-		return nil, err
-	}
-
 	// ====== Runtime config with defaults set ======
+	// Only set runtime guards that the bundled Envoy still has. Envoy logs an envoy_bug for every removed guard set
+	// here, and a later Envoy version will reject the configuration. Removed so far:
+	// - envoy.reloadable_features.use_http_client_to_fetch_aws_credentials (Envoy 1.33, envoyproxy/envoy#37513)
+	// - envoy.reloadable_features.no_extension_lookup_by_name (Envoy 1.39, envoyproxy/envoy#45325)
 	result := map[string]interface{}{
 		// Allow all deprecated features to be enabled by Envoy. This prevents warnings or hard errors when
 		// it is sent config that is being deprecated.
@@ -144,22 +138,6 @@ func getRuntimeConfigLayer0() (map[string]interface{}, error) {
 		// This is a temporary hack flag to tell Envoy not to mutate
 		// tracing headers that it did not originate.
 		"envoy.reloadable_features.http_set_tracing_decision_in_request_id": setTracingDecision,
-
-		// Default is set to true.
-		// Envoy will create NACK if this env variable is set to true AND there is extension missing url for it
-		// If set to false Envoy will still lookup extension by name.
-		// Refer to https://www.envoyproxy.io/docs/envoy/latest/version_history/v1.22.0#minor-behavior-changes
-		"envoy.reloadable_features.no_extension_lookup_by_name": setNoExtensionLookupByName,
-
-		// Default is set to false.
-		// Envoy introduced an option to use http async client to fetch aws metadata credentials instead of using libcurl.
-		// This effort was to deprecated the usage of libcurl in Envoy.
-		// See:
-		// https://github.com/envoyproxy/envoy/pull/29880
-		// https://github.com/envoyproxy/envoy/pull/30626
-		// https://github.com/envoyproxy/envoy/pull/30731
-		// https://github.com/envoyproxy/envoy/pull/31135
-		"envoy.reloadable_features.use_http_client_to_fetch_aws_credentials": setUseHttpClientToFetchAwsCredentials,
 	}
 
 	// ====== Runtime config with no defaults set ======
@@ -1716,11 +1694,6 @@ func setRelayBootstrapEnvVariables(agentConfig config.AgentConfig, envoyCLIInst 
 	if _, exists := os.LookupEnv("RELAY_BUFFER_LIMIT_BYTES"); !exists {
 		log.Infof("RELAY_BUFFER_LIMIT_BYTES is not set, setting default value as: %v", agentConfig.RelayBufferLimitBytes)
 		os.Setenv("RELAY_BUFFER_LIMIT_BYTES", fmt.Sprint(agentConfig.RelayBufferLimitBytes))
-	}
-
-	if _, exists := os.LookupEnv("ENVOY_USE_HTTP_CLIENT_TO_FETCH_AWS_CREDENTIALS"); !exists {
-		log.Infof("ENVOY_USE_HTTP_CLIENT_TO_FETCH_AWS_CREDENTIALS is not set, setting default value as: %v", agentConfig.EnvoyUseHttpClientToFetchAwsCredentials)
-		os.Setenv("ENVOY_USE_HTTP_CLIENT_TO_FETCH_AWS_CREDENTIALS", fmt.Sprint(agentConfig.EnvoyUseHttpClientToFetchAwsCredentials))
 	}
 
 	region := os.Getenv("AWS_REGION")
