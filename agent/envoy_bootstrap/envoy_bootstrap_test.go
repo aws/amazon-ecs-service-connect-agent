@@ -16,6 +16,8 @@ package bootstrap
 import (
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -3248,4 +3250,50 @@ func TestBuildMetadataForNode_FipsModeEnabled_InvalidValue(t *testing.T) {
 			assert.False(t, fipsExists, "fipsModeEnabled should not exist when invalid value is provided")
 		}
 	}
+}
+
+// The ECS platform info collected from TMDS reaches the envoy node metadata.
+func TestBuildMetadataForNode_EcsPlatformInfoFromTmds(t *testing.T) {
+	// setup() also clears PATH, so uname fails and systemInfo is absent from the
+	// node. The superset match below only checks the ECS fields.
+	setup()
+	const containerPath = "/v4/0123456789abcdef-1234567890"
+	tmds := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case containerPath + "/task":
+			w.Write([]byte(`{
+				"Cluster": "arn:aws:ecs:us-west-2:111122223333:cluster/test",
+				"TaskARN": "arn:aws:ecs:us-west-2:111122223333:task/test/abc",
+				"AvailabilityZone": "us-west-2a", "AvailabilityZoneID": "usw2-az1",
+				"Containers": [{"Name": "envoy",
+					"Networks": [{"NetworkMode": "awsvpc", "IPv4Addresses": ["10.0.1.10"]}]}]}`))
+		case containerPath:
+			w.Write([]byte(`{"Name": "envoy", "Limits": {"CPU": 2, "Memory": 512}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer tmds.Close()
+	t.Setenv("AWS_EXECUTION_ENV", "AWS_ECS_EC2")
+	t.Setenv("ECS_CONTAINER_METADATA_URI_V4", tmds.URL+containerPath)
+
+	metadata, err := buildMetadataForNode()
+	assert.Nil(t, err)
+
+	expectedYaml := `
+id: id
+cluster: cluster
+metadata:
+  aws.appmesh.platformInfo:
+    AvailabilityZone: us-west-2a
+    AvailabilityZoneID: usw2-az1
+    supportedIPFamilies: IPv4_ONLY
+    ecsPlatformInfo:
+      ecsLaunchType: AWS_ECS_EC2
+      ecsClusterArn: arn:aws:ecs:us-west-2:111122223333:cluster/test
+      ecsTaskArn: arn:aws:ecs:us-west-2:111122223333:task/test/abc
+      CPU: "2"
+      Memory: "512"
+`
+	checkMessageSupersetMatch(t, buildNode("id", "cluster", metadata), expectedYaml)
 }
