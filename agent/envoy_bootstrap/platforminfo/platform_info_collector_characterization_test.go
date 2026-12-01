@@ -22,10 +22,10 @@ package platforminfo
 // _CurrentBehavior pin behavior we expect to change; each carries a TODO that
 // describes the desired behavior.
 //
-// The three TMDS calls made by buildMetadataForEcsPlatform are:
-//   1. GET <uri>/task -> Cluster, TaskARN, AvailabilityZone, AvailabilityZoneID
+// buildMetadataForEcsPlatform makes two TMDS calls, each retried on failure:
+//   1. GET <uri>/task -> Cluster, TaskARN, AvailabilityZone, AvailabilityZoneID,
+//                        and Containers[].Networks[] -> supportedIPFamilies
 //   2. GET <uri>      -> Limits.CPU / Limits.Memory of the envoy container
-//   3. GET <uri>/task -> Containers[].Networks[] -> supportedIPFamilies
 
 import (
 	"net/http"
@@ -60,7 +60,7 @@ const (
 
 	// Error bodies as the ECS agent TMDS handlers write them: a JSON *string*,
 	// not a JSON object (utils.WriteJSONResponse with a string message).
-	ecsAgent404JSONStringBody = `"V4 container metadata handler: unable to get container metadata: container not found"`
+	ecsAgent404JSONStringBody = `"V4 container metadata handler: unable to get container ID from request: unable to get docker ID from v3 endpoint ID: 0a1b2c3d-1111-2222-3333-444455556666"`
 	ecsAgent500JSONStringBody = `"V4 container metadata handler: unable to generate metadata for container"`
 	// tollbooth rate-limiter rejection: plain text, not JSON at all.
 	tollbooth429PlainTextBody = "You have reached maximum request limit."
@@ -86,6 +86,7 @@ type fakeTmds struct {
 	taskCalls      int
 	containerCalls int
 	otherCalls     int
+	userAgents     []string
 	srv            *httptest.Server
 }
 
@@ -96,6 +97,8 @@ func newFakeTmds(t *testing.T, task []tmdsResponse, container []tmdsResponse) *f
 // newFakeTmdsAt serves the container endpoint at containerPath (e.g. a /v3/... or
 // /v4/... path) and the task endpoint at containerPath + "/task".
 func newFakeTmdsAt(t *testing.T, containerPath string, task []tmdsResponse, container []tmdsResponse) *fakeTmds {
+	// Keep retries fast in tests; individual tests can override after this call.
+	setTmdsRetryForTest(t, 150*time.Millisecond, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}, 2*time.Second)
 	f := &fakeTmds{containerPath: containerPath, task: task, container: container}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -105,6 +108,7 @@ func newFakeTmdsAt(t *testing.T, containerPath string, task []tmdsResponse, cont
 func (f *fakeTmds) handle(w http.ResponseWriter, r *http.Request) {
 	var resp tmdsResponse
 	f.mu.Lock()
+	f.userAgents = append(f.userAgents, r.UserAgent())
 	switch r.URL.Path {
 	case f.containerPath + ecsContainerMetadataTaskPath:
 		resp = pick(f.task, f.taskCalls)
@@ -118,10 +122,27 @@ func (f *fakeTmds) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 	if resp.delay > 0 {
-		time.Sleep(resp.delay)
+		// Stop waiting when the client gives up, so server shutdown does not
+		// wait out the delay of a request that already timed out.
+		timer := time.NewTimer(resp.delay)
+		defer timer.Stop()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-timer.C:
+		}
 	}
 	w.WriteHeader(resp.status)
 	w.Write([]byte(resp.body))
+}
+
+// setTmdsRetryForTest overrides the TMDS retry settings of both endpoints for
+// the duration of t.
+func setTmdsRetryForTest(t *testing.T, attemptTimeout time.Duration, backoffs []time.Duration, callBudget time.Duration) {
+	oldTimeout, oldTask, oldContainer := tmdsAttemptTimeout, tmdsTaskRetry, tmdsContainerRetry
+	policy := tmdsRetryPolicy{backoffs: backoffs, budget: callBudget}
+	tmdsAttemptTimeout, tmdsTaskRetry, tmdsContainerRetry = attemptTimeout, policy, policy
+	t.Cleanup(func() { tmdsAttemptTimeout, tmdsTaskRetry, tmdsContainerRetry = oldTimeout, oldTask, oldContainer })
 }
 
 func pick(seq []tmdsResponse, i int) tmdsResponse {
@@ -201,15 +222,14 @@ func TestBuildMetadataForEcsPlatform_EndToEnd_AllCallsSucceed(t *testing.T) {
 	}, info, "AZ/AZID are moved from ecsPlatformInfo to the top-level mapping")
 }
 
-// Call pattern: /task is fetched separately for call 1 and call 3, and the
-// container endpoint once.
-func TestBuildMetadataForEcsPlatform_TaskFetchedTwice_CurrentBehavior(t *testing.T) {
+// Call pattern: /task is fetched once and reused for supportedIPFamilies, and
+// the container endpoint once.
+func TestBuildMetadataForEcsPlatform_TaskFetchedOnce(t *testing.T) {
 	f := newFakeTmds(t, []tmdsResponse{ok(awsvpcTaskIPv4Body)}, []tmdsResponse{ok(envoyContainerBody)})
 	runEcsPlatform(t, f)
 
 	taskCalls, containerCalls, otherCalls := f.counts()
-	// TODO: fetch /task once and derive both the task fields and supportedIPFamilies from it.
-	assert.Equal(t, 2, taskCalls, "/task is fetched separately for call 1 and call 3")
+	assert.Equal(t, 1, taskCalls, "/task is fetched once and reused for supportedIPFamilies")
 	assert.Equal(t, 1, containerCalls)
 	assert.Equal(t, 0, otherCalls)
 }
@@ -249,17 +269,15 @@ func TestBuildMetadataForEcsPlatform_PrefersV4UriOverV3(t *testing.T) {
 
 	v4Task, v4Container, _ := v4.counts()
 	v3Task, v3Container, _ := v3.counts()
-	assert.Equal(t, 3, v4Task+v4Container)
+	assert.Equal(t, 2, v4Task+v4Container)
 	assert.Equal(t, 0, v3Task+v3Container)
 }
 
-// Envoy still gets cluster / task ARN / AZ when calls 2 and 3 fail: call 1 ok,
-// call 2 failed (no CPU/Memory), call 3 failed (no IP families).
-func TestBuildMetadataForEcsPlatform_LaterCallsFail_StillHasClusterAndTaskArn(t *testing.T) {
+// Envoy still gets cluster / task ARN / AZ / IP families when the container
+// endpoint keeps failing: only CPU/Memory are missing.
+func TestBuildMetadataForEcsPlatform_ContainerEndpointFails_TaskFieldsKept(t *testing.T) {
 	f := newFakeTmds(t,
-		// call 1 ok, call 3 throttled
-		[]tmdsResponse{ok(awsvpcTaskIPv4Body), {status: http.StatusTooManyRequests, body: tollbooth429PlainTextBody}},
-		// call 2: container endpoint returns a 500
+		[]tmdsResponse{ok(awsvpcTaskIPv4Body)},
 		[]tmdsResponse{{status: http.StatusInternalServerError, body: ecsAgent500JSONStringBody}},
 	)
 	mapping := runEcsPlatform(t, f)
@@ -271,12 +289,12 @@ func TestBuildMetadataForEcsPlatform_LaterCallsFail_StillHasClusterAndTaskArn(t 
 	assert.Equal(t, "usw2-az1", mapping[AvailabilityZoneIDKey])
 	assert.NotContains(t, info, ecsEnvoyContainerCpuLimit)
 	assert.NotContains(t, info, ecsEnvoyContainerMemoryLimit)
-	assert.NotContains(t, mapping, supportedIPFamiliesKey)
+	assert.Equal(t, "IPv4_ONLY", mapping[supportedIPFamiliesKey])
 
 	// And through the public entry point, with a fresh fake serving the same
 	// sequence, BuildMetadata still returns no error.
 	fresh := newFakeTmds(t,
-		[]tmdsResponse{ok(awsvpcTaskIPv4Body), {status: http.StatusTooManyRequests, body: tollbooth429PlainTextBody}},
+		[]tmdsResponse{ok(awsvpcTaskIPv4Body)},
 		[]tmdsResponse{{status: http.StatusInternalServerError, body: ecsAgent500JSONStringBody}},
 	)
 	t.Setenv(ecsContainerMetadataUriV4Env, fresh.uri())
@@ -285,10 +303,9 @@ func TestBuildMetadataForEcsPlatform_LaterCallsFail_StillHasClusterAndTaskArn(t 
 	assert.Contains(t, *md, metadataNamespace)
 }
 
-// Calls 1 and 3 are separate fetches of the same /task document, so a /task
-// endpoint that fails between them produces a node with a cluster/task ARN but
-// no supportedIPFamilies.
-func TestBuildMetadataForEcsPlatform_TaskEndpointFlapsBetweenCall1AndCall3_CurrentBehavior(t *testing.T) {
+// /task is fetched once, so a /task endpoint that fails after the first response
+// cannot produce a node with a cluster/task ARN but no supportedIPFamilies.
+func TestBuildMetadataForEcsPlatform_TaskEndpointFlaps_NoPartialNode(t *testing.T) {
 	f := newFakeTmds(t,
 		[]tmdsResponse{ok(awsvpcTaskIPv4Body), {status: http.StatusInternalServerError, body: ecsAgent500JSONStringBody}},
 		[]tmdsResponse{ok(envoyContainerBody)},
@@ -298,26 +315,27 @@ func TestBuildMetadataForEcsPlatform_TaskEndpointFlapsBetweenCall1AndCall3_Curre
 	info := ecsInfo(t, mapping)
 	assert.Equal(t, "arn:aws:ecs:us-west-2:111122223333:cluster/test", info[ecsClusterArnKey])
 	assert.Equal(t, "2", info[ecsEnvoyContainerCpuLimit])
-	// TODO: fetch /task once and derive both the task fields and supportedIPFamilies from
-	// the same document (and retry on non-200), so this cannot produce a partial node.
-	assert.NotContains(t, mapping, supportedIPFamiliesKey)
+	assert.Equal(t, "IPv4_ONLY", mapping[supportedIPFamiliesKey])
+	taskCalls, _, _ := f.counts()
+	assert.Equal(t, 1, taskCalls)
 }
 
-// A slow but finite response is still used. This must keep passing after a
-// client timeout is added (as long as the timeout is above 300ms). The missing
-// timeout itself is not pinned here: a test for it needs an endpoint that hangs,
-// which would hang today's code.
+// A slow but finite response (300ms, under the production attempt timeout) is
+// still used. TestTmdsRetry_HungEndpointTimesOut covers responses that never come.
 func TestBuildMetadataForEcsPlatform_SlowButFiniteResponseIsUsed(t *testing.T) {
 	f := newFakeTmds(t,
 		[]tmdsResponse{ok(awsvpcTaskIPv4Body)},
 		[]tmdsResponse{{status: http.StatusOK, body: envoyContainerBody, delay: 300 * time.Millisecond}},
 	)
+	// Use the production attempt timeout for this test.
+	setTmdsRetryForTest(t, defaultTmdsAttemptTimeout, tmdsTaskRetry.backoffs, 2*time.Second)
+	assert.Greater(t, defaultTmdsAttemptTimeout, 300*time.Millisecond)
 	mapping := runEcsPlatform(t, f)
 	assert.Equal(t, "2", ecsInfo(t, mapping)[ecsEnvoyContainerCpuLimit])
 }
 
-// No retries: one failed response is final for each call.
-func TestBuildMetadataForEcsPlatform_NoRetryOnFailure_CurrentBehavior(t *testing.T) {
+// Transient failures are retried, and the later successful response is used.
+func TestBuildMetadataForEcsPlatform_RetriesTransientFailures(t *testing.T) {
 	f := newFakeTmds(t,
 		[]tmdsResponse{
 			{status: http.StatusInternalServerError, body: ecsAgent500JSONStringBody},
@@ -329,14 +347,12 @@ func TestBuildMetadataForEcsPlatform_NoRetryOnFailure_CurrentBehavior(t *testing
 	mapping := runEcsPlatform(t, f)
 
 	taskCalls, containerCalls, _ := f.counts()
-	// TODO: retry transient failures (5xx, 404, 429) with backoff; then a later
-	// successful response would be used and these counts would be > 2 / > 1.
-	assert.Equal(t, 2, taskCalls)
-	assert.Equal(t, 1, containerCalls)
+	assert.Equal(t, 3, taskCalls)
+	assert.Equal(t, 2, containerCalls)
 	info := ecsInfo(t, mapping)
-	assert.NotContains(t, info, ecsClusterArnKey)
-	assert.NotContains(t, info, ecsEnvoyContainerCpuLimit)
-	assert.NotContains(t, mapping, supportedIPFamiliesKey)
+	assert.Equal(t, "arn:aws:ecs:us-west-2:111122223333:cluster/test", info[ecsClusterArnKey])
+	assert.Equal(t, "2", info[ecsEnvoyContainerCpuLimit])
+	assert.Equal(t, "IPv4_ONLY", mapping[supportedIPFamiliesKey])
 }
 
 // ---------------------------------------------------------------------------
@@ -353,8 +369,8 @@ var non200Cases = []struct {
 	{"429_PlainTextBody", http.StatusTooManyRequests, tollbooth429PlainTextBody},
 }
 
-// Call 1 (getEcsContainerMetadata): non-200 bodies fail json.Unmarshal into a map,
-// a warning is logged and no task fields are set.
+// /task (getEcsContainerMetadata): non-200 responses are rejected, retried, and
+// in the end no task fields are set.
 func TestGetEcsContainerMetadata_Non200(t *testing.T) {
 	for _, tc := range non200Cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -366,8 +382,7 @@ func TestGetEcsContainerMetadata_Non200(t *testing.T) {
 	}
 }
 
-// Call 2 (getEcsEnvoyContainerMetadata): non-200 bodies that are not JSON objects
-// fail json.Unmarshal and return before the unchecked Limits assertion, so no panic.
+// Container endpoint (getEcsEnvoyContainerMetadata): non-200 responses are rejected.
 func TestGetEcsEnvoyContainerMetadata_Non200(t *testing.T) {
 	for _, tc := range non200Cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,33 +394,32 @@ func TestGetEcsEnvoyContainerMetadata_Non200(t *testing.T) {
 	}
 }
 
-// Call 3 (getEcsContainerSupportedIPFamilies): non-200 bodies -> "".
+// supportedIPFamilies: a /task that only returns non-200s -> "".
 func TestGetEcsContainerSupportedIPFamilies_Non200(t *testing.T) {
 	for _, tc := range non200Cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeTmds(t, []tmdsResponse{{status: tc.status, body: tc.body}}, nil)
-			assert.Equal(t, "", getEcsContainerSupportedIPFamilies(f.uri()+ecsContainerMetadataTaskPath))
+			assert.Equal(t, "", supportedIPFamiliesFromUri(f.uri()+ecsContainerMetadataTaskPath))
 		})
 	}
 }
 
-// The status code is never checked: a non-200 whose body happens to be a JSON
-// object is treated as valid metadata.
-func TestGetEcsContainerMetadata_Non200WithJSONObjectBodyIsAccepted_CurrentBehavior(t *testing.T) {
+// The status code is checked: a non-200 whose body happens to be a JSON object
+// is not treated as metadata.
+func TestGetEcsContainerMetadata_Non200WithJSONObjectBodyIsRejected(t *testing.T) {
 	f := newFakeTmds(t, []tmdsResponse{{status: http.StatusInternalServerError, body: `{"Cluster": "FromAnErrorBody"}`}}, nil)
 	ecsMetadata := map[string]interface{}{}
 	getEcsContainerMetadata(f.uri()+ecsContainerMetadataTaskPath, ecsMetadata)
-	// TODO: treat any non-200 as a failure (and retry if transient) instead of parsing the body.
-	assert.Equal(t, "FromAnErrorBody", ecsMetadata[ecsClusterArnKey])
+	assert.Empty(t, ecsMetadata)
 }
 
 // ---------------------------------------------------------------------------
 // Call 2: Limits handling
 // ---------------------------------------------------------------------------
 
-// A 200 from the container endpoint without "Limits" panics on the unchecked
-// type assertion metadataMap["Limits"].(map[string]interface{}).
-func TestGetEcsEnvoyContainerMetadata_200WithoutLimitsPanics_CurrentBehavior(t *testing.T) {
+// A 200 from the container endpoint without a "Limits" object does not panic:
+// it is retried, and in the end CPU/Memory are absent.
+func TestGetEcsEnvoyContainerMetadata_200WithoutLimits(t *testing.T) {
 	for name, body := range map[string]string{
 		"NoLimitsKey":     `{"Name": "ecs-service-connect-abc"}`,
 		"EmptyObject":     `{}`,
@@ -415,54 +429,55 @@ func TestGetEcsEnvoyContainerMetadata_200WithoutLimitsPanics_CurrentBehavior(t *
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeTmds(t, nil, []tmdsResponse{ok(body)})
-			// TODO: the fix should flip this to assert.NotPanics and assert that CPU/Memory are
-			// simply absent (with a warning logged).
-			assert.Panics(t, func() { getEcsEnvoyContainerMetadata(f.uri(), map[string]interface{}{}) })
+			ecsMetadata := map[string]interface{}{}
+			assert.NotPanics(t, func() { getEcsEnvoyContainerMetadata(f.uri(), ecsMetadata) })
+			assert.Empty(t, ecsMetadata)
+			_, containerCalls, _ := f.counts()
+			assert.Equal(t, len(tmdsContainerRetry.backoffs)+1, containerCalls)
 		})
 	}
 }
 
-// The panic propagates out of BuildMetadata. Nothing in buildMetadataForNode
-// (envoy_bootstrap.go) recovers, so in the agent this would crash bootstrap.
-func TestBuildMetadata_ContainerEndpoint200WithoutLimitsPanics_CurrentBehavior(t *testing.T) {
+// BuildMetadata does not panic on a container response without Limits, and keeps
+// the task fields and supportedIPFamilies.
+func TestBuildMetadata_ContainerEndpoint200WithoutLimits(t *testing.T) {
 	f := newFakeTmds(t, []tmdsResponse{ok(awsvpcTaskIPv4Body)}, []tmdsResponse{ok(`{}`)})
 	isolateEnv(t)
 	t.Setenv(ecsExecutionEnvVar, "AWS_ECS_EC2")
 	t.Setenv(ecsContainerMetadataUriV4Env, f.uri())
-	// TODO: the fix should flip this to assert.NotPanics; the node should keep cluster/task ARN
-	// and supportedIPFamilies and only omit CPU/Memory.
-	assert.Panics(t, func() { BuildMetadata() })
+	var md *map[string]interface{}
+	assert.NotPanics(t, func() { md, _ = BuildMetadata() })
+	mapping := (*md)[metadataNamespace].(map[string]interface{})
+	assert.Equal(t, "IPv4_ONLY", mapping[supportedIPFamiliesKey])
+	info := ecsInfo(t, mapping)
+	assert.Equal(t, "arn:aws:ecs:us-west-2:111122223333:cluster/test", info[ecsClusterArnKey])
+	assert.NotContains(t, info, ecsEnvoyContainerCpuLimit)
 }
 
-// Limits present but CPU missing: fmt.Sprintf("%v", nil) is "<nil>", which is != "",
-// so the literal string "<nil>" is emitted as the CPU limit.
-func TestGetEcsEnvoyContainerMetadata_LimitsWithoutCPU_EmitsNilString_CurrentBehavior(t *testing.T) {
+// Limits present but CPU missing: CPU is omitted (not emitted as "<nil>").
+func TestGetEcsEnvoyContainerMetadata_LimitsWithoutCPU_OmitsCPU(t *testing.T) {
 	f := newFakeTmds(t, nil, []tmdsResponse{ok(`{"Limits": {"Memory": 512}}`)})
 	ecsMetadata := map[string]interface{}{}
 	getEcsEnvoyContainerMetadata(f.uri(), ecsMetadata)
-	// TODO: omit CPU when it is absent rather than emitting "<nil>".
-	assert.Equal(t, "<nil>", ecsMetadata[ecsEnvoyContainerCpuLimit])
+	assert.NotContains(t, ecsMetadata, ecsEnvoyContainerCpuLimit)
 	assert.Equal(t, "512", ecsMetadata[ecsEnvoyContainerMemoryLimit])
 }
 
-// Limits present but Memory missing: the Memory limit is emitted as "<nil>".
+// Limits present but Memory missing: Memory is omitted (not emitted as "<nil>").
 // The TMDS schema marks Limits.CPU and Limits.Memory as omitempty.
-func TestGetEcsEnvoyContainerMetadata_LimitsWithoutMemory_EmitsNilString_CurrentBehavior(t *testing.T) {
+func TestGetEcsEnvoyContainerMetadata_LimitsWithoutMemory_OmitsMemory(t *testing.T) {
 	f := newFakeTmds(t, nil, []tmdsResponse{ok(`{"Limits": {"CPU": 256}}`)})
 	ecsMetadata := map[string]interface{}{}
 	getEcsEnvoyContainerMetadata(f.uri(), ecsMetadata)
 	assert.Equal(t, "256", ecsMetadata[ecsEnvoyContainerCpuLimit])
-	// TODO: omit Memory when it is absent rather than emitting "<nil>".
-	assert.Equal(t, "<nil>", ecsMetadata[ecsEnvoyContainerMemoryLimit])
+	assert.NotContains(t, ecsMetadata, ecsEnvoyContainerMemoryLimit)
 }
 
-func TestGetEcsEnvoyContainerMetadata_EmptyLimits_EmitsNilStrings_CurrentBehavior(t *testing.T) {
+func TestGetEcsEnvoyContainerMetadata_EmptyLimits_OmitsBoth(t *testing.T) {
 	f := newFakeTmds(t, nil, []tmdsResponse{ok(`{"Limits": {}}`)})
 	ecsMetadata := map[string]interface{}{}
 	getEcsEnvoyContainerMetadata(f.uri(), ecsMetadata)
-	// TODO: omit CPU and Memory when they are absent rather than emitting "<nil>".
-	assert.Equal(t, "<nil>", ecsMetadata[ecsEnvoyContainerCpuLimit])
-	assert.Equal(t, "<nil>", ecsMetadata[ecsEnvoyContainerMemoryLimit])
+	assert.Empty(t, ecsMetadata)
 }
 
 // Numeric formatting of Limits values via fmt.Sprintf("%v", float64).
@@ -504,9 +519,15 @@ func TestGetEcsEnvoyContainerMetadata_ConnectionError(t *testing.T) {
 // Call 3: every path in getEcsContainerSupportedIPFamilies that returns ""
 // ---------------------------------------------------------------------------
 
+// supportedIPFamiliesFromUri fetches /task the way buildMetadataForEcsPlatform does
+// and derives supportedIPFamilies from it.
+func supportedIPFamiliesFromUri(uri string) string {
+	return supportedIPFamiliesFromTaskMetadata(getEcsContainerMetadata(uri, map[string]interface{}{}))
+}
+
 func supportedIPFamiliesFor(t *testing.T, taskBody string) string {
 	f := newFakeTmds(t, []tmdsResponse{ok(taskBody)}, nil)
-	return getEcsContainerSupportedIPFamilies(f.uri() + ecsContainerMetadataTaskPath)
+	return supportedIPFamiliesFromUri(f.uri() + ecsContainerMetadataTaskPath)
 }
 
 // Path 1a: getEcsMetadata fails because the HTTP request fails.
@@ -514,7 +535,7 @@ func TestGetEcsContainerSupportedIPFamilies_Empty_MetadataFetchError(t *testing.
 	f := newFakeTmds(t, nil, nil)
 	uri := f.uri() + ecsContainerMetadataTaskPath
 	f.srv.Close()
-	assert.Equal(t, "", getEcsContainerSupportedIPFamilies(uri))
+	assert.Equal(t, "", supportedIPFamiliesFromUri(uri))
 }
 
 // Path 1b: getEcsMetadata fails because the body is not a JSON object.
@@ -572,28 +593,24 @@ func TestGetEcsContainerSupportedIPFamilies_Empty_AwsvpcFirstContainerHasNoIPs(t
 }
 
 // Path 4 (variant): awsvpc, containers[0] has no Networks, containers[1] has them.
-// Network mode is found by scanning all containers, but IP families are read
-// from containers[0] only, so the result is "".
-func TestGetEcsContainerSupportedIPFamilies_AwsvpcFirstContainerLacksNetworks_CurrentBehavior(t *testing.T) {
+// All containers share the task ENI in awsvpc, so the first container with
+// addresses is used.
+func TestGetEcsContainerSupportedIPFamilies_AwsvpcFirstContainerLacksNetworks(t *testing.T) {
 	containers := `[
 		{"Name": "app", "Type": "NORMAL", "KnownStatus": "PULLED"},
 		{"Name": "ecs-service-connect-abc", "Type": "NORMAL", "KnownStatus": "RUNNING",
 		 "Networks": [{"NetworkMode": "awsvpc", "IPv4Addresses": ["10.0.1.10"]}]}
 	]`
-	// TODO: in awsvpc mode all containers share the task ENI, so pick the first container that
-	// has Networks (or union across containers) instead of containers[0]. Expected: "IPv4_ONLY".
-	assert.Equal(t, "", supportedIPFamiliesFor(t, awsvpcTaskBody(containers)))
+	assert.Equal(t, "IPv4_ONLY", supportedIPFamiliesFor(t, awsvpcTaskBody(containers)))
 }
 
-// Same data, opposite order: the result depends only on the order of the
-// Containers array, i.e. it is deterministic given that order.
-func TestGetEcsContainerSupportedIPFamilies_AwsvpcResultDependsOnContainerOrder_CurrentBehavior(t *testing.T) {
+// Same data, either order: the result does not depend on the order of Containers.
+func TestGetEcsContainerSupportedIPFamilies_AwsvpcResultIndependentOfContainerOrder(t *testing.T) {
 	withNetworks := `{"Name": "ecs-service-connect-abc", "Networks": [{"NetworkMode": "awsvpc", "IPv4Addresses": ["10.0.1.10"]}]}`
 	withoutNetworks := `{"Name": "app"}`
 
 	assert.Equal(t, "IPv4_ONLY", supportedIPFamiliesFor(t, awsvpcTaskBody(`[`+withNetworks+`,`+withoutNetworks+`]`)))
-	// TODO: should also be "IPv4_ONLY" once the fix stops depending on containers[0].
-	assert.Equal(t, "", supportedIPFamiliesFor(t, awsvpcTaskBody(`[`+withoutNetworks+`,`+withNetworks+`]`)))
+	assert.Equal(t, "IPv4_ONLY", supportedIPFamiliesFor(t, awsvpcTaskBody(`[`+withoutNetworks+`,`+withNetworks+`]`)))
 }
 
 // Path 5: bridge mode without a CNI_PAUSE container.
@@ -627,8 +644,8 @@ func TestGetEcsContainerSupportedIPFamilies_AwsvpcDualStack(t *testing.T) {
 	assert.Equal(t, "ALL", supportedIPFamiliesFor(t, awsvpcTaskBody(containers)))
 }
 
-// Unexpected JSON shapes in /task currently panic on unchecked type assertions.
-func TestGetEcsContainerSupportedIPFamilies_MalformedShapesPanic_CurrentBehavior(t *testing.T) {
+// Unexpected JSON shapes in /task do not panic; supportedIPFamilies is "".
+func TestGetEcsContainerSupportedIPFamilies_MalformedShapes(t *testing.T) {
 	for name, containers := range map[string]string{
 		"ContainersNotArray":    `{"Name": "a"}`,
 		"ContainerNotObject":    `["a"]`,
@@ -638,8 +655,9 @@ func TestGetEcsContainerSupportedIPFamilies_MalformedShapesPanic_CurrentBehavior
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeTmds(t, []tmdsResponse{ok(awsvpcTaskBody(containers))}, nil)
-			// TODO: the fix should use checked type assertions and return "" (with a warning).
-			assert.Panics(t, func() { getEcsContainerSupportedIPFamilies(f.uri() + ecsContainerMetadataTaskPath) })
+			var got string
+			assert.NotPanics(t, func() { got = supportedIPFamiliesFromUri(f.uri() + ecsContainerMetadataTaskPath) })
+			assert.Equal(t, "", got)
 		})
 	}
 }
