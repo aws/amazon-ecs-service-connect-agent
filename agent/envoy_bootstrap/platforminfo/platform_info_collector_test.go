@@ -25,6 +25,11 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
+// originalPath is captured before any test runs. setup() clears the whole
+// environment, PATH included, and some tests rely on that (uname then fails,
+// so no systemInfo is emitted).
+var originalPath = os.Getenv("PATH")
+
 func setup() {
 	os.Clearenv()
 }
@@ -193,6 +198,9 @@ func setupEcsBridgeModeMetadataServer() *httptest.Server {
 }
 
 func TestBuildSystemInfoMap(t *testing.T) {
+	// Restore PATH in case an earlier test called setup(); otherwise uname is
+	// not found and this test fails depending on test order.
+	t.Setenv("PATH", originalPath)
 	md, err := BuildMetadata()
 	assert.Nil(t, err)
 	assert.NotNil(t, md)
