@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -189,18 +190,27 @@ func TestEnvoyLoggingLevelResetBehavior(t *testing.T) {
 			agentConfig.SetDefaults()
 			agentConfig.EnvoyLogLevel = "trace"
 
+			// The fake Envoy handler runs on server goroutines, so guard its state.
+			var mu sync.Mutex
 			var debugTimestamp, resetTimestamp time.Time
-			resetCalled := false
+			resetCount := 0
+			resets := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				return resetCount
+			}
 
 			agentURL, cleanup := setupLoggingTestServers(t, &agentConfig,
 				func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
 					switch r.URL.Query().Get("level") {
 					case "debug":
 						debugTimestamp = time.Now()
 						io.WriteString(w, "active loggers:\n\tadmin: debug\n")
 					case "trace":
 						resetTimestamp = time.Now()
-						resetCalled = true
+						resetCount++
 						io.WriteString(w, "active loggers:\n\tadmin: trace\n")
 					default:
 						http.Error(w, "unexpected level", http.StatusBadRequest)
@@ -223,13 +233,24 @@ func TestEnvoyLoggingLevelResetBehavior(t *testing.T) {
 
 			time.Sleep(5 * time.Second)
 
-			assert.Equal(t, tc.expectReset, resetCalled)
+			assert.Equal(t, tc.expectReset, resets() > 0)
 			if tc.expectReset {
+				mu.Lock()
 				assert.GreaterOrEqual(t, resetTimestamp.Sub(debugTimestamp), 2*time.Second)
+				mu.Unlock()
 			}
 			res, err = http.Post(url, "", nil)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedReRequestCode, res.StatusCode)
+
+			// A successful non-permanent change arms another reset that cannot be
+			// cancelled. Wait for it here: the next subtest's fake Envoy listens on
+			// the same port (netlistenertest picks ports from a fixed start), so a
+			// reset left pending would reach it and look like its own.
+			if tc.expectReset && tc.expectedReRequestCode == http.StatusOK {
+				assert.Eventually(t, func() bool { return resets() >= 2 }, 5*time.Second, 50*time.Millisecond,
+					"the reset armed by the last request should fire before cleanup")
+			}
 		})
 	}
 }
