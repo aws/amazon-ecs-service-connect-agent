@@ -319,3 +319,54 @@ func TestSkipDeprecatedLogsInvalidValue(t *testing.T) {
 	agentConfig.SetDefaults()
 	assert.True(t, agentConfig.SkipDeprecatedLogs) // Should fall back to default (true)
 }
+
+func TestHcStartupPollDefaults(t *testing.T) {
+	var agentConfig AgentConfig
+	agentConfig.SetDefaults()
+
+	// The startup phase is disabled by default, so health checks keep today's behaviour
+	assert.Equal(t, time.Duration(0), agentConfig.HcStartupPollInterval)
+	assert.Equal(t, HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT*time.Second, agentConfig.HcStartupPollMaxDuration)
+	assert.Equal(t, HC_POLL_INTERVAL_MS_DEFAULT*time.Millisecond, agentConfig.HcPollInterval)
+}
+
+func TestHcStartupPollValidations(t *testing.T) {
+	var agentConfig AgentConfig
+	defer os.Unsetenv("HC_STARTUP_POLL_INTERVAL_MS")
+	defer os.Unsetenv("HC_STARTUP_POLL_MAX_DURATION_S")
+
+	// Valid values are honored
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "250")
+	os.Setenv("HC_STARTUP_POLL_MAX_DURATION_S", "90")
+	agentConfig.SetDefaults()
+	assert.Equal(t, 250*time.Millisecond, agentConfig.HcStartupPollInterval)
+	assert.Equal(t, 90*time.Second, agentConfig.HcStartupPollMaxDuration)
+	// HC_POLL_INTERVAL_MS is unaffected
+	assert.Equal(t, HC_POLL_INTERVAL_MS_DEFAULT*time.Millisecond, agentConfig.HcPollInterval)
+
+	// Explicit 0 disables the startup phase
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "0")
+	agentConfig.SetDefaults()
+	assert.Equal(t, time.Duration(0), agentConfig.HcStartupPollInterval)
+
+	// Test minimum bounds
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "99")
+	os.Setenv("HC_STARTUP_POLL_MAX_DURATION_S", "0")
+	agentConfig.SetDefaults()
+	assert.Equal(t, HC_STARTUP_POLL_INTERVAL_MS_DEFAULT*time.Millisecond, agentConfig.HcStartupPollInterval)
+	assert.Equal(t, HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT*time.Second, agentConfig.HcStartupPollMaxDuration)
+
+	// Test maximum bounds
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "2001")
+	os.Setenv("HC_STARTUP_POLL_MAX_DURATION_S", "301")
+	agentConfig.SetDefaults()
+	assert.Equal(t, HC_STARTUP_POLL_INTERVAL_MS_DEFAULT*time.Millisecond, agentConfig.HcStartupPollInterval)
+	assert.Equal(t, HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT*time.Second, agentConfig.HcStartupPollMaxDuration)
+
+	// Negative and non-numeric values fall back to the defaults
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "-100")
+	os.Setenv("HC_STARTUP_POLL_MAX_DURATION_S", "abc")
+	agentConfig.SetDefaults()
+	assert.Equal(t, HC_STARTUP_POLL_INTERVAL_MS_DEFAULT*time.Millisecond, agentConfig.HcStartupPollInterval)
+	assert.Equal(t, HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT*time.Second, agentConfig.HcStartupPollMaxDuration)
+}

@@ -159,6 +159,8 @@ These environment variables offer controls to alter Amazon ECS Service Connect A
 |`APPNET_AGENT_MAX_LOG_FILE_SIZE` |1.0 |The max size of log file of the agent (unit: MB)  |1.0   |
 |`APPNET_AGENT_MAX_RETENTION_COUNT` |3 |The max number of log files of the agent  |5   |
 |`HC_POLL_INTERVAL_MS` |2000 |The interval at which the agent health checks envoy (unit: ms)  | 10000   |
+|`HC_STARTUP_POLL_INTERVAL_MS` |200 |Enables a startup health check phase and sets its poll interval. During this phase the agent health checks Envoy at this interval until Envoy first reports `LIVE` or `HC_STARTUP_POLL_MAX_DURATION_S` has passed, whichever comes first, and then uses `HC_POLL_INTERVAL_MS` for the rest of the task's life. Polls never overlap. Valid values are 0 (disabled) or 100-2000 (unit: ms)  | 0 (disabled)   |
+|`HC_STARTUP_POLL_MAX_DURATION_S` |60 |Maximum length of the startup health check phase enabled by `HC_STARTUP_POLL_INTERVAL_MS`. Valid values are 1-300 (unit: s)  | 60   |
 |`HC_DISCONNECTED_TIMEOUT_S`  | 3600 | Timeout after which a continued disconnection from management server would result in failing orchestrator health checks (unit: s) | 604800 |
 |`APPNET_AGENT_POLL_ENVOY_READINESS_INTERVAL_S` |5 | Specified by the controller when running on EKS, this specifies the interval of non-daemon envoy health checks by agent. (second) |5   |
 |`APPNET_AGENT_POLL_ENVOY_READINESS_TIMEOUT_S` |180 |The timeout of non-daemon envoy health check (second) |180   |
