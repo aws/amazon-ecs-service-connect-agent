@@ -211,6 +211,14 @@ func (healthStatus *HealthStatus) computeHealthCheck(agentConfig config.AgentCon
 		if healthStatus.ManagementServerConnectionStatus == connected {
 			healthStatus.HealthStatus = Healthy
 		} else {
+			if healthStatus.ManagementServerDisconnectedTimestamp == nil {
+				// '/ready' reported LIVE before any '/stats' call succeeded, so the management server
+				// connection state is not known yet. Treat Envoy as disconnected from now on, so the
+				// HC_DISCONNECTED_TIMEOUT_S grace period applies as for a known disconnection.
+				log.Debug("Envoy is LIVE but the management server connection state is unknown")
+				disconnectedTimestamp := time.Now()
+				healthStatus.ManagementServerDisconnectedTimestamp = &disconnectedTimestamp
+			}
 			if time.Since(*healthStatus.ManagementServerDisconnectedTimestamp) < agentConfig.HcDisconnectedTimeout {
 				healthStatus.HealthStatus = Healthy
 			} else {
@@ -259,19 +267,92 @@ func (healthStatus *HealthStatus) StartHealthCheck(
 	envoyEndPointData.agentStartTime = agentStartTime
 	healthStatus.EnvoyReadinessState = NOT_INITIALIZED
 
-	// Poll Envoy health once every 5 Envoy PID poll
+	// Loop forever
+	healthStatus.pollEnvoyHealth(&envoyEndPointData, agentConfig, messageSources, nil)
+}
+
+// pollEnvoyHealth runs the health check loop until stop is closed. A nil stop channel runs it forever.
+// Polls never overlap: the loop runs one poll at a time and the ticker drops ticks it cannot deliver.
+func (healthStatus *HealthStatus) pollEnvoyHealth(
+	envoyEndPointData *EnvoyEndpointHttpData,
+	agentConfig config.AgentConfig,
+	messageSources *messagesources.MessageSources,
+	stop <-chan struct{}) {
+
 	// Add Jitter between 10ms - 50ms
 	jitter := time.Duration(rand.Intn(40)+10) * time.Millisecond
-	ticker := time.NewTicker(agentConfig.HcPollInterval + jitter)
+	schedule := newHealthCheckPollSchedule(agentConfig, jitter, time.Now())
+	if schedule.inStartupPhase {
+		log.Infof("Health check startup phase enabled: polling Envoy every %s until it is LIVE or for at most %s, then every %s",
+			schedule.startupInterval, schedule.startupMaxDuration, schedule.steadyInterval)
+	}
+	ticker := time.NewTicker(schedule.currentInterval())
 	defer ticker.Stop()
 
-	// Loop forever
 	for {
 		select {
 		case <-ticker.C:
-			healthStatus.computeHealthStatus(&envoyEndPointData, messageSources, agentConfig)
+			healthStatus.computeHealthStatus(envoyEndPointData, messageSources, agentConfig)
 		case <-messageSources.BlockingEnvoyStatusTrigger:
-			healthStatus.computeHealthStatus(&envoyEndPointData, messageSources, agentConfig)
+			healthStatus.computeHealthStatus(envoyEndPointData, messageSources, agentConfig)
+		case <-stop:
+			return
+		}
+		if schedule.update(healthStatus.EnvoyState, time.Now()) {
+			ticker.Reset(schedule.currentInterval())
 		}
 	}
+}
+
+// healthCheckPollSchedule decides how often the agent polls Envoy's health.
+// When the startup phase is enabled (HC_STARTUP_POLL_INTERVAL_MS > 0), the agent polls at the startup
+// interval until Envoy first reports LIVE or the startup phase reaches HC_STARTUP_POLL_MAX_DURATION_S,
+// whichever comes first. After that it polls at HC_POLL_INTERVAL_MS for the rest of the task's life.
+type healthCheckPollSchedule struct {
+	startupInterval    time.Duration
+	startupMaxDuration time.Duration
+	steadyInterval     time.Duration
+	startTime          time.Time
+	inStartupPhase     bool
+}
+
+func newHealthCheckPollSchedule(agentConfig config.AgentConfig, jitter time.Duration, startTime time.Time) *healthCheckPollSchedule {
+	return &healthCheckPollSchedule{
+		startupInterval:    agentConfig.HcStartupPollInterval,
+		startupMaxDuration: agentConfig.HcStartupPollMaxDuration,
+		steadyInterval:     agentConfig.HcPollInterval + jitter,
+		startTime:          startTime,
+		inStartupPhase:     agentConfig.HcStartupPollInterval > 0,
+	}
+}
+
+func (schedule *healthCheckPollSchedule) currentInterval() time.Duration {
+	if schedule.inStartupPhase {
+		return schedule.startupInterval
+	}
+	return schedule.steadyInterval
+}
+
+// update ends the startup phase once Envoy is LIVE or the startup phase has run for its maximum duration.
+// It returns true only on the call that ends the startup phase, so the caller can reset its ticker.
+func (schedule *healthCheckPollSchedule) update(envoyState string, now time.Time) bool {
+	if !schedule.inStartupPhase {
+		return false
+	}
+
+	var reason string
+	elapsed := now.Sub(schedule.startTime)
+	switch {
+	case envoyState == LIVE:
+		reason = "live"
+	case elapsed >= schedule.startupMaxDuration:
+		reason = "max"
+	default:
+		return false
+	}
+
+	schedule.inStartupPhase = false
+	log.Infof("Health check startup phase done reason=%s elapsed=%s, polling Envoy every %s",
+		reason, elapsed.Round(time.Millisecond), schedule.steadyInterval)
+	return true
 }
