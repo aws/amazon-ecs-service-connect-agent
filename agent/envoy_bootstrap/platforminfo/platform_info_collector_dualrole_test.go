@@ -265,8 +265,8 @@ func TestDualRole_AppMeshEc2HostMode_IPFamiliesAlwaysAbsent_CurrentBehavior(t *t
 	assert.Equal(t, "256", info[ecsEnvoyContainerCpuLimit])
 	assert.Equal(t, "usw2-az2", zoneIdOf(t, mapping))
 	// ... and supportedIPFamilies is absent because "host" hits the default branch.
-	// Retrying until supportedIPFamilies is non-empty would always exhaust the
-	// retry budget here; failing bootstrap on empty families would break every
+	// Retrying until supportedIPFamilies is non-empty would always use every
+	// retry here; failing bootstrap on empty families would break every
 	// App Mesh host-mode task.
 	assert.NotContains(t, mapping, supportedIPFamiliesKey)
 }
