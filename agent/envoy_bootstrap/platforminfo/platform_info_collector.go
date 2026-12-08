@@ -15,14 +15,17 @@ package platforminfo
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net"
 	"net/http"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-app-mesh-agent/agent/client"
 	"github.com/aws/aws-app-mesh-agent/agent/envoy_bootstrap/env"
@@ -74,6 +77,53 @@ const (
 	systemInfoKey       = "systemInfo"
 	sysPlatformKey      = "systemPlatform"
 	sysKernelVersionKey = "systemKernelVersion"
+)
+
+// tmdsRetryPolicy sets how one TMDS endpoint is retried: up to len(backoffs)+1
+// attempts, each limited to tmdsAttemptTimeout, waiting backoffs[i] before
+// attempt i+2. budget caps the total time of all attempts and backoffs.
+type tmdsRetryPolicy struct {
+	backoffs []time.Duration
+	budget   time.Duration
+}
+
+// newTmdsRetryPolicy returns a policy whose budget fits every attempt at its
+// full attemptTimeout plus all backoffs, so the budget never shortens an attempt.
+// The budget is computed once, from the attemptTimeout passed in.
+func newTmdsRetryPolicy(attemptTimeout time.Duration, backoffs ...time.Duration) tmdsRetryPolicy {
+	budget := time.Duration(len(backoffs)+1) * attemptTimeout
+	for _, backoff := range backoffs {
+		budget += backoff
+	}
+	return tmdsRetryPolicy{backoffs: backoffs, budget: budget}
+}
+
+// defaultTmdsAttemptTimeout leaves room for a slow but healthy TMDS (for example
+// on a loaded host), because a response that times out is lost.
+const defaultTmdsAttemptTimeout = 2 * time.Second
+
+// TMDS request settings. Variables so tests can shorten them. If TMDS accepts
+// connections but never answers, bootstrap waits at most about 10.6s in total:
+// 6.5s for /task plus 4.1s for the container endpoint, fetched one after the other.
+var (
+	// The production budgets below are computed from defaultTmdsAttemptTimeout,
+	// not from this variable. Raising this alone can let a budget cut the last
+	// attempt short, so tests change it only through setTmdsRetryForTest, which
+	// sets the timeout and the budgets together.
+	tmdsAttemptTimeout = defaultTmdsAttemptTimeout
+	// /task gives the task fields and supportedIPFamilies: 3 attempts, 6.5s.
+	tmdsTaskRetry = newTmdsRetryPolicy(defaultTmdsAttemptTimeout, 100*time.Millisecond, 400*time.Millisecond)
+	// The container endpoint gives only the envoy CPU and memory limits: 2 attempts, 4.1s.
+	tmdsContainerRetry = newTmdsRetryPolicy(defaultTmdsAttemptTimeout, 100*time.Millisecond)
+	tmdsHttpClient     = &http.Client{}
+)
+
+const (
+	// maxTmdsBodyBytes bounds how much of a TMDS response is read. A larger
+	// response is rejected and not retried.
+	maxTmdsBodyBytes = 1 << 20
+	// maxLoggedBodyBytes bounds how much of a failed response body is logged.
+	maxLoggedBodyBytes = 200
 )
 
 // validNetworkModes defines the set of valid ECS network modes
@@ -135,11 +185,12 @@ func buildMetadataForEcsPlatform(mapping map[string]interface{}) {
 
 		// Look for V4 URI first and fallback on V3 URI
 		ecsContainerMetadataUri := env.Or(ecsContainerMetadataUriV4Env, env.Get(ecsContainerMetadataUriEnv))
-		// Get ECS container metadata
+		// Get ECS container metadata. /task is fetched once and used for both the
+		// task fields and supportedIPFamilies.
 		if ecsContainerMetadataUri != "" {
-			getEcsContainerMetadata(ecsContainerMetadataUri+ecsContainerMetadataTaskPath, ecsMetadata)
+			taskMetadata := getEcsContainerMetadata(ecsContainerMetadataUri+ecsContainerMetadataTaskPath, ecsMetadata)
 			getEcsEnvoyContainerMetadata(ecsContainerMetadataUri, ecsMetadata)
-			supportedIPFamilies = getEcsContainerSupportedIPFamilies(ecsContainerMetadataUri + ecsContainerMetadataTaskPath)
+			supportedIPFamilies = supportedIPFamiliesFromTaskMetadata(taskMetadata)
 		}
 		// The AZ info is available from ECS container metadata itself
 		if availabilityZone, exists := ecsMetadata[AvailabilityZoneKey]; exists {
@@ -214,11 +265,19 @@ func GetZoneId(metadata *structpb.Struct) string {
 	return ""
 }
 
-func getEcsContainerMetadata(uri string, ecsMetadata map[string]interface{}) {
-	metadataMap, err := getEcsMetadata(uri)
-	if err != nil {
+// getEcsContainerMetadata fetches the TMDS task metadata from uri, copies the
+// task fields into ecsMetadata and returns the task metadata (nil if no JSON
+// object was received). A response without a non-empty Containers array is
+// retried; if every attempt lacks it, the task fields from the last response
+// are still used.
+func getEcsContainerMetadata(uri string, ecsMetadata map[string]interface{}) map[string]interface{} {
+	metadataMap, err := getEcsMetadata(uri, requireContainers, tmdsTaskRetry)
+	if metadataMap == nil {
 		log.Warnf("Failed generating ECS platform info from ECS metadata: %v", err)
-		return
+		return nil
+	}
+	if err != nil {
+		log.Warnf("Using incomplete ECS task metadata: %v", err)
 	}
 
 	// For reference on all the information that is returned from the task metadata endpoint, see
@@ -236,76 +295,172 @@ func getEcsContainerMetadata(uri string, ecsMetadata map[string]interface{}) {
 	if availabilityZoneID, exists := metadataMap["AvailabilityZoneID"]; exists {
 		ecsMetadata[AvailabilityZoneIDKey] = availabilityZoneID
 	}
-
+	return metadataMap
 }
 
+// getEcsEnvoyContainerMetadata fetches this container's TMDS metadata from uri
+// and copies its CPU and Memory limits into ecsMetadata. A response without a
+// Limits object is retried. A missing limit is omitted.
 func getEcsEnvoyContainerMetadata(uri string, ecsMetadata map[string]interface{}) {
-
-	response, err := http.Get(uri)
+	metadataMap, err := getEcsMetadata(uri, requireLimits, tmdsContainerRetry)
 	if err != nil {
-		log.Warnf("Unable to fetch ECS envoy container metadata from %s: %v", uri, err)
-		return
-	}
-	defer response.Body.Close()
-	responseBody, err := ioutil.ReadAll(response.Body)
-	if err != nil {
-		log.Warnf("Unable to read ECS envoy container metadata: %v", err)
-		return
-	}
-
-	var metadataMap map[string]interface{}
-	err = json.Unmarshal(responseBody, &metadataMap)
-	if err != nil {
-		log.Warnf("Unable to parse ECS envoy container metadata: %v", err)
+		log.Warnf("Unable to get ECS envoy container metadata: %v", err)
 		return
 	}
 
 	// For reference on all the information that is returned from the task metadata endpoint, see
 	// https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-metadata-endpoint-v4.html
 	// Here we only pick the ones that are needed.
-	if CPULimit := fmt.Sprintf("%v", metadataMap["Limits"].(map[string]interface{})["CPU"]); CPULimit != "" {
-		ecsMetadata[ecsEnvoyContainerCpuLimit] = CPULimit
-	}
-	if MemoryLimit := fmt.Sprintf("%v", metadataMap["Limits"].(map[string]interface{})["Memory"]); MemoryLimit != "" {
-		ecsMetadata[ecsEnvoyContainerMemoryLimit] = MemoryLimit
+	limits := metadataMap["Limits"].(map[string]interface{}) // checked by requireLimits
+	for limitKey, metadataKey := range map[string]string{"CPU": ecsEnvoyContainerCpuLimit, "Memory": ecsEnvoyContainerMemoryLimit} {
+		value, exists := limits[limitKey]
+		if !exists || value == nil {
+			continue
+		}
+		if formatted := fmt.Sprintf("%v", value); formatted != "" {
+			ecsMetadata[metadataKey] = formatted
+		}
 	}
 }
 
-func getEcsMetadata(uri string) (map[string]interface{}, error) {
-	var metadataMap map[string]interface{}
-	response, err := http.Get(uri)
+func requireContainers(metadataMap map[string]interface{}) error {
+	if containers, isArray := metadataMap["Containers"].([]interface{}); !isArray || len(containers) == 0 {
+		return errors.New("response has no Containers")
+	}
+	return nil
+}
+
+func requireLimits(metadataMap map[string]interface{}) error {
+	if _, isObject := metadataMap["Limits"].(map[string]interface{}); !isObject {
+		return errors.New("response has no Limits object")
+	}
+	return nil
+}
+
+// getEcsMetadata fetches a JSON object from the TMDS endpoint uri, retrying as
+// set by policy. It retries transport errors, 429 and 5xx responses, bodies
+// that are not a JSON object, and objects for which complete returns an error.
+// On success it returns the object and nil. Otherwise it returns the last JSON
+// object it received (nil if none) and the last error.
+func getEcsMetadata(uri string, complete func(map[string]interface{}) error, policy tmdsRetryPolicy) (map[string]interface{}, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), policy.budget)
+	defer cancel()
+
+	attempts := len(policy.backoffs) + 1
+	var lastObject map[string]interface{}
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			if !waitOrDone(ctx, policy.backoffs[attempt-2]) {
+				return lastObject, fmt.Errorf("%v (gave up after %d of %d attempts: time budget used)", err, attempt-1, attempts)
+			}
+		}
+		var metadataMap map[string]interface{}
+		var retryable bool
+		metadataMap, retryable, err = fetchTmdsObject(ctx, uri)
+		if err == nil {
+			lastObject = metadataMap
+			if complete != nil {
+				err = complete(metadataMap)
+			}
+		}
+		if err == nil {
+			return metadataMap, nil
+		}
+		log.Warnf("TMDS request to %s failed (attempt %d/%d): %v", uri, attempt, attempts, err)
+		if !retryable {
+			return lastObject, err
+		}
+	}
+	return lastObject, err
+}
+
+// waitOrDone waits for d. It returns true if ctx is still live afterwards, and
+// false if ctx is done first or by the time d has passed.
+func waitOrDone(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		// When ctx expires at the same moment, select can pick either case. Check
+		// again so the next attempt does not start with an expired budget.
+		return ctx.Err() == nil
+	}
+}
+
+// isRetryableStatus reports whether a TMDS response status may succeed on retry:
+// 429 (throttled), 5xx, and 404. Other 4xx statuses (for example 400) are final.
+//
+// The ECS agent returns 404 when its state has no entry yet for the endpoint ID
+// in the URI (agent/handlers/v4/tmdsstate.go). For a running envoy this should
+// not last, but it cannot be ruled out (for example around an ECS agent
+// restart), and the Fargate TMDS implementation is not public. A 404 returns at
+// once, so retrying it costs only the backoffs, while giving up loses the
+// metadata for the envoy's whole lifetime.
+func isRetryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status == http.StatusNotFound || status >= 500
+}
+
+// fetchTmdsObject makes one GET request to uri and decodes the body as a JSON
+// object. On failure it also reports whether a retry may succeed.
+func fetchTmdsObject(ctx context.Context, uri string) (map[string]interface{}, bool, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, tmdsAttemptTimeout)
+	defer cancel()
+	request, err := client.CreateStandardAgentHttpRequest(http.MethodGet, uri, nil)
 	if err != nil {
-		log.Warnf("Unable to fetch ECS container metadata from %s: %v", uri, err)
-		return nil, err
+		return nil, false, err
+	}
+	response, err := tmdsHttpClient.Do(request.WithContext(attemptCtx))
+	if err != nil {
+		return nil, true, err
 	}
 	defer response.Body.Close()
-	responseBody, err := ioutil.ReadAll(response.Body)
+	// Read one byte past the limit to tell a body that is exactly at the limit
+	// from one that is larger.
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxTmdsBodyBytes+1))
 	if err != nil {
-		log.Warnf("Unable to read ECS container metadata: %v", err)
-		return nil, err
+		return nil, true, fmt.Errorf("unable to read response: %v", err)
 	}
-
-	err = json.Unmarshal(responseBody, &metadataMap)
-	if err != nil {
-		log.Warnf("Unable to parse ECS container metadata: %s, %v", responseBody, err)
-		return nil, err
+	if response.StatusCode != http.StatusOK {
+		return nil, isRetryableStatus(response.StatusCode),
+			fmt.Errorf("status %d, body: %q", response.StatusCode, truncateForLog(responseBody))
 	}
-	return metadataMap, nil
+	if len(responseBody) > maxTmdsBodyBytes {
+		// A retry returns the same body, so do not retry.
+		return nil, false, fmt.Errorf("response too large (over %d bytes)", maxTmdsBodyBytes)
+	}
+	var metadataMap map[string]interface{}
+	if err := json.Unmarshal(responseBody, &metadataMap); err != nil {
+		return nil, true, fmt.Errorf("unable to parse response: %v, body: %q", err, truncateForLog(responseBody))
+	}
+	if metadataMap == nil {
+		return nil, true, errors.New("response body is JSON null")
+	}
+	return metadataMap, true, nil
 }
 
-func getEcsContainerSupportedIPFamilies(uri string) string {
-	metadataMap, err := getEcsMetadata(uri)
-	if err != nil {
-		log.Warnf("Failed generating SupportedIPFamilies info from ECS metadata: %v", err)
+func truncateForLog(body []byte) string {
+	if len(body) > maxLoggedBodyBytes {
+		return string(body[:maxLoggedBodyBytes]) + "...(truncated)"
+	}
+	return string(body)
+}
+
+// supportedIPFamiliesFromTaskMetadata derives supportedIPFamilies from TMDS task
+// metadata. It returns "" when they cannot be determined (including when
+// metadataMap is nil).
+func supportedIPFamiliesFromTaskMetadata(metadataMap map[string]interface{}) string {
+	if metadataMap == nil {
+		log.Warnf("Failed generating SupportedIPFamilies info: no ECS task metadata")
 		return ""
 	}
-	containers := metadataMap["Containers"]
-	if containers == nil || len(containers.([]interface{})) == 0 {
+	containersArray, isArray := metadataMap["Containers"].([]interface{})
+	if !isArray || len(containersArray) == 0 {
 		log.Warnf("Containers info not found in ECS metadata: %v", metadataMap)
 		return ""
 	}
-
-	containersArray := containers.([]interface{})
 
 	// Determine network mode by iterating through all containers to find a valid one
 	networkMode := getNetworkModeFromContainers(containersArray)
@@ -316,9 +471,16 @@ func getEcsContainerSupportedIPFamilies(uri string) string {
 
 	switch networkMode {
 	case "awsvpc":
-		// In awsvpc mode, we always expect all containers returned in TMDS response to have the complete set
-		// of IP address families so, we just check the first container from the list to infer the supported IP families
-		return getIPFamiliesFromContainer(containersArray[0])
+		// In awsvpc mode all containers share the task ENI, so every container that has
+		// network info reports the same IP address families. Use the first one that has
+		// addresses; containers without network info are skipped.
+		for _, container := range containersArray {
+			if ipFamilies, _ := ipFamiliesOfContainer(container); ipFamilies != "" {
+				return ipFamilies
+			}
+		}
+		log.Warnf("Neither IPv4 or IPv6 addresses are found in any container in ECS metadata")
+		return ""
 	case "bridge":
 		// In bridge mode however, TMDS will always just return IPv4 addresses for application container
 		// therefore, we need to lookup the Pause container to determine the complete set of IP addresses
@@ -337,23 +499,23 @@ func getEcsContainerSupportedIPFamilies(uri string) string {
 func getNetworkModeFromContainers(containers []interface{}) string {
 	// Iterate through all containers to find a valid NetworkMode
 	for _, container := range containers {
-		containerMap := container.(map[string]interface{})
-		networks := containerMap["Networks"]
-		if networks == nil || len(networks.([]interface{})) == 0 {
+		containerMap, isMap := container.(map[string]interface{})
+		if !isMap {
 			continue
 		}
-
-		networksArray := networks.([]interface{})
+		networksArray, isArray := containerMap["Networks"].([]interface{})
+		if !isArray {
+			continue
+		}
 		// Iterate through all networks within this container
 		for _, network := range networksArray {
-			networkMap := network.(map[string]interface{})
-			networkMode := networkMap["NetworkMode"]
-			if networkMode != nil {
-				networkModeStr := networkMode.(string)
-				// Check if it's one of the valid network modes
-				if validNetworkModes[networkModeStr] {
-					return networkModeStr
-				}
+			networkMap, isMap := network.(map[string]interface{})
+			if !isMap {
+				continue
+			}
+			// Check if it's one of the valid network modes
+			if networkMode, isString := networkMap["NetworkMode"].(string); isString && validNetworkModes[networkMode] {
+				return networkMode
 			}
 		}
 	}
@@ -362,8 +524,11 @@ func getNetworkModeFromContainers(containers []interface{}) string {
 
 func findContainerByType(containers []interface{}, containerType string) interface{} {
 	for _, container := range containers {
-		containerMap := container.(map[string]interface{})
-		if containerMap["Type"] != nil && containerMap["Type"].(string) == containerType {
+		containerMap, isMap := container.(map[string]interface{})
+		if !isMap {
+			continue
+		}
+		if t, isString := containerMap["Type"].(string); isString && t == containerType {
 			return container
 		}
 	}
@@ -371,39 +536,50 @@ func findContainerByType(containers []interface{}, containerType string) interfa
 }
 
 func getIPFamiliesFromContainer(containerInfo interface{}) string {
-	networks := containerInfo.(map[string]interface{})["Networks"]
-	if networks == nil || len(networks.([]interface{})) == 0 {
-		log.Warnf("Networks info not found in container info in ECS metadata: %v", containerInfo)
-		return ""
+	ipFamilies, reason := ipFamiliesOfContainer(containerInfo)
+	if ipFamilies == "" {
+		log.Warnf("%s: %v", reason, containerInfo)
+	}
+	return ipFamilies
+}
+
+// ipFamiliesOfContainer returns the IP address families in a container's
+// Networks, or "" and the reason none were found.
+func ipFamiliesOfContainer(containerInfo interface{}) (string, string) {
+	containerMap, isMap := containerInfo.(map[string]interface{})
+	if !isMap {
+		return "", "Container info in ECS metadata is not an object"
+	}
+	networksArray, isArray := containerMap["Networks"].([]interface{})
+	if !isArray || len(networksArray) == 0 {
+		return "", "Networks info not found in container info in ECS metadata"
 	}
 
 	hasIPv4Addresses := false
 	hasIPv6Addresses := false
-	networksArray := networks.([]interface{})
-
-	for i := 0; i < len(networksArray); i++ {
-		networkMap := networksArray[i].(map[string]interface{})
-
-		if networkMap["IPv4Addresses"] != nil && len(networkMap["IPv4Addresses"].([]interface{})) > 0 {
+	for _, network := range networksArray {
+		networkMap, isMap := network.(map[string]interface{})
+		if !isMap {
+			continue
+		}
+		if addresses, isArray := networkMap["IPv4Addresses"].([]interface{}); isArray && len(addresses) > 0 {
 			hasIPv4Addresses = true
 		}
-		if networkMap["IPv6Addresses"] != nil && len(networkMap["IPv6Addresses"].([]interface{})) > 0 {
+		if addresses, isArray := networkMap["IPv6Addresses"].([]interface{}); isArray && len(addresses) > 0 {
 			hasIPv6Addresses = true
 		}
 	}
 
 	if hasIPv4Addresses && hasIPv6Addresses {
-		return "ALL"
+		return "ALL", ""
 	}
 	if hasIPv4Addresses {
-		return "IPv4_ONLY"
+		return "IPv4_ONLY", ""
 	}
 	if hasIPv6Addresses {
-		return "IPv6_ONLY"
+		return "IPv6_ONLY", ""
 	}
-
-	log.Warnf("Neither IPv4 or IPv6 addresses are found in ECS metadata container Networks")
-	return ""
+	return "", "Neither IPv4 or IPv6 addresses are found in ECS metadata container Networks"
 }
 
 func getIPFamiliesForBridgeMode(pauseContainer interface{}, allContainers []interface{}) string {
@@ -476,7 +652,7 @@ func getEc2InstanceMetadata(query string) (string, error) {
 				log.Debugf("unable to make a put call to EC2 Instance Metadata, request url: %s, code: %s "+
 					"to fetch the instance metadata token. Falling back to insure way of calling EC2 Instance Metadata.",
 					tokenRequestUrl, strconv.Itoa(tokenResponse.StatusCode))
-			} else if responseBody, err := ioutil.ReadAll(tokenResponse.Body); err != nil {
+			} else if responseBody, err := io.ReadAll(tokenResponse.Body); err != nil {
 				log.Debugf("unable to make a put call to EC2 Instance Metadata, request url: %s, error: %s "+
 					"to fetch the instance metadata token. Falling back to insure way of calling EC2 Instance Metadata.",
 					tokenRequestUrl, err)
@@ -500,7 +676,7 @@ func getEc2InstanceMetadata(query string) (string, error) {
 		return "", fmt.Errorf("unable to query from IMDSv1, request url: %s, error: %s", requestUrl, err)
 	}
 	defer response.Body.Close()
-	if responseBody, err := ioutil.ReadAll(response.Body); err != nil {
+	if responseBody, err := io.ReadAll(response.Body); err != nil {
 		return "", fmt.Errorf("unable to read EC2 instance metadata for query %s: %v", query, err)
 	} else {
 		return string(responseBody), nil

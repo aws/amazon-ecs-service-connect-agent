@@ -183,9 +183,9 @@ func TestDualRole_AppMeshFargatePV13_V3OnlyUri_CurrentBehavior(t *testing.T) {
 	f := newV3Tmds(t, fargateV3TaskBody, fargateV3ContainerBody)
 	mapping := runEcsPlatformWith(t, "AWS_ECS_FARGATE", "", f.uri())
 
-	// Same 3-call pattern as v4, against the v3 base URI.
+	// Same call pattern as v4, against the v3 base URI.
 	taskCalls, containerCalls, otherCalls := f.counts()
-	assert.Equal(t, 2, taskCalls)
+	assert.Equal(t, 1, taskCalls)
 	assert.Equal(t, 1, containerCalls)
 	assert.Equal(t, 0, otherCalls)
 
@@ -256,17 +256,18 @@ func TestDualRole_AppMeshEc2HostMode_IPFamiliesAlwaysAbsent_CurrentBehavior(t *t
 	f := newFakeTmds(t, []tmdsResponse{ok(ec2HostModeTaskBody)}, []tmdsResponse{ok(ec2ContainerBody)})
 	mapping := runEcsPlatformWith(t, "AWS_ECS_EC2", f.uri(), "")
 
-	// All three calls succeeded ...
+	// Both calls succeeded, and /task was NOT retried: an empty supportedIPFamilies
+	// is a valid result in host mode, not a failed request ...
 	taskCalls, containerCalls, _ := f.counts()
-	assert.Equal(t, 2, taskCalls)
+	assert.Equal(t, 1, taskCalls)
 	assert.Equal(t, 1, containerCalls)
 	info := ecsInfo(t, mapping)
 	assert.Equal(t, "256", info[ecsEnvoyContainerCpuLimit])
 	assert.Equal(t, "usw2-az2", zoneIdOf(t, mapping))
-	// ... yet supportedIPFamilies is absent because "host" hits the default branch.
-	// A fix that retries until supportedIPFamilies is non-empty would always exhaust
-	// its budget here; a fix that fails bootstrap on empty families would break
-	// every App Mesh host-mode task.
+	// ... and supportedIPFamilies is absent because "host" hits the default branch.
+	// Retrying until supportedIPFamilies is non-empty would always exhaust the
+	// retry budget here; failing bootstrap on empty families would break every
+	// App Mesh host-mode task.
 	assert.NotContains(t, mapping, supportedIPFamiliesKey)
 }
 
