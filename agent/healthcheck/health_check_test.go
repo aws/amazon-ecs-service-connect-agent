@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,19 +371,54 @@ func TestComputeManagementServerConnectionStatus_EnvoyConnected(t *testing.T) {
 func TestComputeHealthCheck_EnvoyLive_NoStatsYet_DoesNotPanic(t *testing.T) {
 	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "0")
 	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
-	// '/ready' reported LIVE, but no '/stats' call has succeeded yet, so the management server
-	// connection state and the disconnected timestamp were never set.
-	healthStatus := HealthStatus{
-		EnvoyState: "LIVE",
-	}
 	var agentConfig config.AgentConfig
 	agentConfig.SetDefaults()
+	agentStartTime := time.Now()
+
+	// '/ready' reported LIVE, but no '/stats' call has succeeded yet: only the initial state is set.
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, agentStartTime)
+	healthStatus.EnvoyState = "LIVE"
 
 	assert.NotPanics(t, func() { healthStatus.computeHealthCheck(agentConfig) })
 
-	// The unknown state is treated as a disconnection that just started, so the grace period applies.
+	// Not yet connected since agent start, so the HC_DISCONNECTED_TIMEOUT_S grace period applies.
 	assert.Equal(t, "HEALTHY", healthStatus.HealthStatus)
-	assert.NotNil(t, healthStatus.ManagementServerDisconnectedTimestamp)
+	assert.Equal(t, "NOT_CONNECTED", healthStatus.ManagementServerConnectionStatus)
+	assert.Equal(t, agentStartTime, *healthStatus.ManagementServerDisconnectedTimestamp)
+}
+
+func TestInitialize_SetsValidStartingState(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "0")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+	agentStartTime := time.Now()
+
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, agentStartTime)
+	assert.Equal(t, NOT_INITIALIZED, healthStatus.EnvoyReadinessState)
+	assert.Equal(t, "NOT_CONNECTED", healthStatus.ManagementServerConnectionStatus)
+	assert.Equal(t, agentStartTime, *healthStatus.ManagementServerDisconnectedTimestamp)
+
+	// The first '/stats' showing a connection clears the starting disconnect time.
+	healthStatus.computeManagementServerConnectionStatus(
+		`{ "stats": [ { "name": "control_plane.connected_state", "value": 1 } ] }`)
+	assert.Equal(t, "CONNECTED", healthStatus.ManagementServerConnectionStatus)
+	assert.Nil(t, healthStatus.ManagementServerDisconnectedTimestamp)
+}
+
+func TestInitialize_RelayMode_LeavesConnectionStateUnset(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "1")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, time.Now())
+	assert.Equal(t, NOT_INITIALIZED, healthStatus.EnvoyReadinessState)
+	assert.Equal(t, "", healthStatus.ManagementServerConnectionStatus)
+	assert.Nil(t, healthStatus.ManagementServerDisconnectedTimestamp)
 }
 
 func TestComputeHealthStatus_ReadyLiveStatsUnreachable_DoesNotPanic(t *testing.T) {
@@ -411,7 +447,7 @@ func TestComputeHealthStatus_ReadyLiveStatsUnreachable_DoesNotPanic(t *testing.T
 	messageSources.SetupChannels()
 
 	var healthStatus HealthStatus
-	healthStatus.EnvoyReadinessState = NOT_INITIALIZED
+	healthStatus.initialize(agentConfig, pollData.agentStartTime)
 
 	assert.NotPanics(t, func() { healthStatus.computeHealthStatus(&pollData, &messageSources, agentConfig) })
 	assert.Equal(t, "LIVE", healthStatus.EnvoyState)
@@ -495,12 +531,12 @@ func TestPollEnvoyHealth_StartupPhaseThenSteadyInterval(t *testing.T) {
 	// Envoy reports LIVE from the 3rd '/ready' call
 	const liveFromCall = 3
 	readyCalls := make(chan struct{}, 100)
-	var readyCount int
+	var readyCount atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ready", func(res http.ResponseWriter, req *http.Request) {
-		readyCount++
+		count := readyCount.Add(1)
 		readyCalls <- struct{}{}
-		if readyCount >= liveFromCall {
+		if count >= liveFromCall {
 			fmt.Fprintln(res, "LIVE")
 			return
 		}

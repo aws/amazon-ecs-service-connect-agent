@@ -211,14 +211,6 @@ func (healthStatus *HealthStatus) computeHealthCheck(agentConfig config.AgentCon
 		if healthStatus.ManagementServerConnectionStatus == connected {
 			healthStatus.HealthStatus = Healthy
 		} else {
-			if healthStatus.ManagementServerDisconnectedTimestamp == nil {
-				// '/ready' reported LIVE before any '/stats' call succeeded, so the management server
-				// connection state is not known yet. Treat Envoy as disconnected from now on, so the
-				// HC_DISCONNECTED_TIMEOUT_S grace period applies as for a known disconnection.
-				log.Debug("Envoy is LIVE but the management server connection state is unknown")
-				disconnectedTimestamp := time.Now()
-				healthStatus.ManagementServerDisconnectedTimestamp = &disconnectedTimestamp
-			}
 			if time.Since(*healthStatus.ManagementServerDisconnectedTimestamp) < agentConfig.HcDisconnectedTimeout {
 				healthStatus.HealthStatus = Healthy
 			} else {
@@ -265,10 +257,20 @@ func (healthStatus *HealthStatus) StartHealthCheck(
 	envoyEndPointData.statsReq, _ = client.CreateStandardAgentHttpRequest(http.MethodGet, statsUrl, nil)
 
 	envoyEndPointData.agentStartTime = agentStartTime
-	healthStatus.EnvoyReadinessState = NOT_INITIALIZED
+	healthStatus.initialize(agentConfig, agentStartTime)
 
 	// Loop forever
 	healthStatus.pollEnvoyHealth(&envoyEndPointData, agentConfig, messageSources, nil)
+}
+
+// initialize sets a valid starting state before the first poll.
+func (healthStatus *HealthStatus) initialize(agentConfig config.AgentConfig, agentStartTime time.Time) {
+	healthStatus.EnvoyReadinessState = NOT_INITIALIZED
+	if !agentConfig.EnableRelayModeForXds {
+		// Envoy has not connected to the management server yet, so the disconnect clock starts at agent start.
+		healthStatus.ManagementServerConnectionStatus = notConnected
+		healthStatus.ManagementServerDisconnectedTimestamp = &agentStartTime
+	}
 }
 
 // pollEnvoyHealth runs the health check loop until stop is closed. A nil stop channel runs it forever.
