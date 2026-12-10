@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-app-mesh-agent/agent/client"
@@ -36,6 +37,10 @@ import (
 
 const (
 	metadataNamespace = "aws.appmesh.platformInfo"
+	// diagnosticNamespace holds data about how the agent collected the other
+	// metadata, for logging only. It is a separate namespace so that consumers
+	// never treat it as platform info.
+	diagnosticNamespace = "aws.appmesh.diagnosticInfo"
 
 	// K8s Info
 	k8sVersionEnvVar               = "APPMESH_PLATFORM_K8S_VERSION"
@@ -68,10 +73,15 @@ const (
 	AvailabilityZoneKey         = "AvailabilityZone"
 	AvailabilityZoneIDKey       = "AvailabilityZoneID"
 	supportedIPFamiliesKey      = "supportedIPFamilies"
-	fipsModeEnabledKey          = "fipsModeEnabled"
-	ec2MetadataTokenResource    = "/latest/api/token"
-	ec2ImdsTokenHeader          = "X-aws-ec2-metadata-token"
-	ec2ImdsTokenTtlHeader       = "X-aws-ec2-metadata-token-ttl-seconds"
+	// tmdsFetchInfoKey, inside diagnosticNamespace, reports how each TMDS
+	// endpoint fetch went at bootstrap: attempts, time spent and the error class
+	// of each failed attempt (see tmdsCallStats.entry). It is written whenever a
+	// TMDS URI is set on ECS.
+	tmdsFetchInfoKey         = "tmdsFetchInfo"
+	fipsModeEnabledKey       = "fipsModeEnabled"
+	ec2MetadataTokenResource = "/latest/api/token"
+	ec2ImdsTokenHeader       = "X-aws-ec2-metadata-token"
+	ec2ImdsTokenTtlHeader    = "X-aws-ec2-metadata-token-ttl-seconds"
 
 	// System Information
 	systemInfoKey       = "systemInfo"
@@ -81,21 +91,10 @@ const (
 
 // tmdsRetryPolicy sets how one TMDS endpoint is retried: up to len(backoffs)+1
 // attempts, each limited to tmdsAttemptTimeout, waiting backoffs[i] before
-// attempt i+2. budget caps the total time of all attempts and backoffs.
+// attempt i+2. The longest a fetch can take is therefore the attempts times
+// tmdsAttemptTimeout plus all backoffs.
 type tmdsRetryPolicy struct {
 	backoffs []time.Duration
-	budget   time.Duration
-}
-
-// newTmdsRetryPolicy returns a policy whose budget fits every attempt at its
-// full attemptTimeout plus all backoffs, so the budget never shortens an attempt.
-// The budget is computed once, from the attemptTimeout passed in.
-func newTmdsRetryPolicy(attemptTimeout time.Duration, backoffs ...time.Duration) tmdsRetryPolicy {
-	budget := time.Duration(len(backoffs)+1) * attemptTimeout
-	for _, backoff := range backoffs {
-		budget += backoff
-	}
-	return tmdsRetryPolicy{backoffs: backoffs, budget: budget}
 }
 
 // defaultTmdsAttemptTimeout leaves room for a slow but healthy TMDS (for example
@@ -106,15 +105,11 @@ const defaultTmdsAttemptTimeout = 2 * time.Second
 // connections but never answers, bootstrap waits at most about 10.6s in total:
 // 6.5s for /task plus 4.1s for the container endpoint, fetched one after the other.
 var (
-	// The production budgets below are computed from defaultTmdsAttemptTimeout,
-	// not from this variable. Raising this alone can let a budget cut the last
-	// attempt short, so tests change it only through setTmdsRetryForTest, which
-	// sets the timeout and the budgets together.
 	tmdsAttemptTimeout = defaultTmdsAttemptTimeout
 	// /task gives the task fields and supportedIPFamilies: 3 attempts, 6.5s.
-	tmdsTaskRetry = newTmdsRetryPolicy(defaultTmdsAttemptTimeout, 100*time.Millisecond, 400*time.Millisecond)
+	tmdsTaskRetry = tmdsRetryPolicy{backoffs: []time.Duration{100 * time.Millisecond, 400 * time.Millisecond}}
 	// The container endpoint gives only the envoy CPU and memory limits: 2 attempts, 4.1s.
-	tmdsContainerRetry = newTmdsRetryPolicy(defaultTmdsAttemptTimeout, 100*time.Millisecond)
+	tmdsContainerRetry = tmdsRetryPolicy{backoffs: []time.Duration{100 * time.Millisecond}}
 	tmdsHttpClient     = &http.Client{}
 )
 
@@ -166,11 +161,14 @@ func buildMetadataForK8sPlatform(mapping map[string]interface{}) {
 	}
 }
 
-func buildMetadataForEcsPlatform(mapping map[string]interface{}) {
+// buildMetadataForEcsPlatform adds ECS platform info to mapping. It returns the
+// tmdsFetchInfo entries, or nil if TMDS was not called.
+func buildMetadataForEcsPlatform(mapping map[string]interface{}) []interface{} {
 	// ECS platform information
 
 	// Networks info: supportedIPFamilies, it's not an ECS only info, for others we may also need to set this
 	supportedIPFamilies := ""
+	var tmdsFetchInfo []interface{}
 
 	ecsLaunchType := env.Get(ecsExecutionEnvVar)
 	if ecsLaunchType != "" {
@@ -188,9 +186,11 @@ func buildMetadataForEcsPlatform(mapping map[string]interface{}) {
 		// Get ECS container metadata. /task is fetched once and used for both the
 		// task fields and supportedIPFamilies.
 		if ecsContainerMetadataUri != "" {
-			taskMetadata := getEcsContainerMetadata(ecsContainerMetadataUri+ecsContainerMetadataTaskPath, ecsMetadata)
-			getEcsEnvoyContainerMetadata(ecsContainerMetadataUri, ecsMetadata)
+			taskMetadata, taskStats := getEcsContainerMetadata(ecsContainerMetadataUri+ecsContainerMetadataTaskPath, ecsMetadata)
+			containerStats := getEcsEnvoyContainerMetadata(ecsContainerMetadataUri, ecsMetadata)
 			supportedIPFamilies = supportedIPFamiliesFromTaskMetadata(taskMetadata)
+
+			tmdsFetchInfo = []interface{}{taskStats.entry(), containerStats.entry()}
 		}
 		// The AZ info is available from ECS container metadata itself
 		if availabilityZone, exists := ecsMetadata[AvailabilityZoneKey]; exists {
@@ -209,6 +209,7 @@ func buildMetadataForEcsPlatform(mapping map[string]interface{}) {
 		}
 		mapping[ecsPlatformInfoKey] = ecsMetadata
 	}
+	return tmdsFetchInfo
 }
 
 func buildMetadataFromSystemInfo(mapping map[string]interface{}) {
@@ -235,7 +236,7 @@ func BuildMetadata() (*map[string]interface{}, error) {
 	mapping := make(map[string]interface{})
 
 	buildMetadataForK8sPlatform(mapping)
-	buildMetadataForEcsPlatform(mapping)
+	tmdsFetchInfo := buildMetadataForEcsPlatform(mapping)
 	buildMetadataFromSystemInfo(mapping)
 
 	if fipsModeEnabled, err := env.TruthyOrElse("APPNET_FIPS_MODE_ENABLED", false); err != nil {
@@ -247,6 +248,9 @@ func BuildMetadata() (*map[string]interface{}, error) {
 
 	if len(mapping) != 0 {
 		md[metadataNamespace] = mapping
+	}
+	if tmdsFetchInfo != nil {
+		md[diagnosticNamespace] = map[string]interface{}{tmdsFetchInfoKey: tmdsFetchInfo}
 	}
 
 	return &md, nil
@@ -269,12 +273,14 @@ func GetZoneId(metadata *structpb.Struct) string {
 // task fields into ecsMetadata and returns the task metadata (nil if no JSON
 // object was received). A response without a non-empty Containers array is
 // retried; if every attempt lacks it, the task fields from the last response
-// are still used.
-func getEcsContainerMetadata(uri string, ecsMetadata map[string]interface{}) map[string]interface{} {
-	metadataMap, err := getEcsMetadata(uri, requireContainers, tmdsTaskRetry)
+// are still used. It also returns how the fetch went.
+func getEcsContainerMetadata(uri string, ecsMetadata map[string]interface{}) (map[string]interface{}, tmdsCallStats) {
+	metadataMap, stats, err := getEcsMetadata(tmdsEndpointTask, uri, requireContainers, tmdsTaskRetry)
+	// The task fields below are still used from an object that lacks Containers.
+	stats.incomplete = err != nil && metadataMap != nil
 	if metadataMap == nil {
 		log.Warnf("Failed generating ECS platform info from ECS metadata: %v", err)
-		return nil
+		return nil, stats
 	}
 	if err != nil {
 		log.Warnf("Using incomplete ECS task metadata: %v", err)
@@ -295,17 +301,18 @@ func getEcsContainerMetadata(uri string, ecsMetadata map[string]interface{}) map
 	if availabilityZoneID, exists := metadataMap["AvailabilityZoneID"]; exists {
 		ecsMetadata[AvailabilityZoneIDKey] = availabilityZoneID
 	}
-	return metadataMap
+	return metadataMap, stats
 }
 
 // getEcsEnvoyContainerMetadata fetches this container's TMDS metadata from uri
 // and copies its CPU and Memory limits into ecsMetadata. A response without a
-// Limits object is retried. A missing limit is omitted.
-func getEcsEnvoyContainerMetadata(uri string, ecsMetadata map[string]interface{}) {
-	metadataMap, err := getEcsMetadata(uri, requireLimits, tmdsContainerRetry)
+// Limits object is retried. A missing limit is omitted. It returns how the
+// fetch went.
+func getEcsEnvoyContainerMetadata(uri string, ecsMetadata map[string]interface{}) tmdsCallStats {
+	metadataMap, stats, err := getEcsMetadata(tmdsEndpointContainer, uri, requireLimits, tmdsContainerRetry)
 	if err != nil {
 		log.Warnf("Unable to get ECS envoy container metadata: %v", err)
-		return
+		return stats
 	}
 
 	// For reference on all the information that is returned from the task metadata endpoint, see
@@ -321,18 +328,19 @@ func getEcsEnvoyContainerMetadata(uri string, ecsMetadata map[string]interface{}
 			ecsMetadata[metadataKey] = formatted
 		}
 	}
+	return stats
 }
 
 func requireContainers(metadataMap map[string]interface{}) error {
 	if containers, isArray := metadataMap["Containers"].([]interface{}); !isArray || len(containers) == 0 {
-		return errors.New("response has no Containers")
+		return &tmdsAttemptError{class: tmdsErrMissingContainers, err: errors.New("response has no Containers")}
 	}
 	return nil
 }
 
 func requireLimits(metadataMap map[string]interface{}) error {
 	if _, isObject := metadataMap["Limits"].(map[string]interface{}); !isObject {
-		return errors.New("response has no Limits object")
+		return &tmdsAttemptError{class: tmdsErrMissingLimits, err: errors.New("response has no Limits object")}
 	}
 	return nil
 }
@@ -341,23 +349,28 @@ func requireLimits(metadataMap map[string]interface{}) error {
 // set by policy. It retries transport errors, 429 and 5xx responses, bodies
 // that are not a JSON object, and objects for which complete returns an error.
 // On success it returns the object and nil. Otherwise it returns the last JSON
-// object it received (nil if none) and the last error.
-func getEcsMetadata(uri string, complete func(map[string]interface{}) error, policy tmdsRetryPolicy) (map[string]interface{}, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), policy.budget)
-	defer cancel()
+// object it received (nil if none) and the last error. Either way it returns
+// how many attempts were made, how long they took and why each one failed.
+func getEcsMetadata(endpoint, uri string, complete func(map[string]interface{}) error, policy tmdsRetryPolicy) (map[string]interface{}, tmdsCallStats, error) {
+	start := time.Now()
+	stats := tmdsCallStats{endpoint: endpoint}
+	done := func(object map[string]interface{}, err error) (map[string]interface{}, tmdsCallStats, error) {
+		stats.elapsed = time.Since(start)
+		stats.failed = err != nil
+		return object, stats, err
+	}
 
 	attempts := len(policy.backoffs) + 1
 	var lastObject map[string]interface{}
 	var err error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
-			if !waitOrDone(ctx, policy.backoffs[attempt-2]) {
-				return lastObject, fmt.Errorf("%v (gave up after %d of %d attempts: time budget used)", err, attempt-1, attempts)
-			}
+			time.Sleep(policy.backoffs[attempt-2])
 		}
 		var metadataMap map[string]interface{}
 		var retryable bool
-		metadataMap, retryable, err = fetchTmdsObject(ctx, uri)
+		stats.attempts++
+		metadataMap, retryable, err = fetchTmdsObject(uri)
 		if err == nil {
 			lastObject = metadataMap
 			if complete != nil {
@@ -365,28 +378,129 @@ func getEcsMetadata(uri string, complete func(map[string]interface{}) error, pol
 			}
 		}
 		if err == nil {
-			return metadataMap, nil
+			return done(metadataMap, nil)
 		}
+		stats.errorClasses = append(stats.errorClasses, tmdsErrorClass(err))
 		log.Warnf("TMDS request to %s failed (attempt %d/%d): %v", uri, attempt, attempts, err)
 		if !retryable {
-			return lastObject, err
+			stats.stopReason = tmdsStopNotRetryable
+			return done(lastObject, err)
 		}
 	}
-	return lastObject, err
+	stats.stopReason = tmdsStopAttemptsUsed
+	return done(lastObject, err)
 }
 
-// waitOrDone waits for d. It returns true if ctx is still live afterwards, and
-// false if ctx is done first or by the time d has passed.
-func waitOrDone(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		// When ctx expires at the same moment, select can pick either case. Check
-		// again so the next attempt does not start with an expired budget.
-		return ctx.Err() == nil
+// Why getEcsMetadata stopped without success, reported as stopReason.
+const (
+	tmdsStopAttemptsUsed = "attempts used"
+	tmdsStopNotRetryable = "not retryable"
+)
+
+// TMDS error classes reported in tmdsFetchInfo errors[]. The values are part
+// of the node metadata format; tests check them as literals so that a rename
+// shows up as a test failure.
+const (
+	tmdsErrStatusFormat      = "status %d"
+	tmdsErrTimeout           = "timeout"
+	tmdsErrConnRefused       = "connection refused"
+	tmdsErrConnReset         = "connection reset"
+	tmdsErrConnClosed        = "connection closed"
+	tmdsErrTransport         = "transport error"
+	tmdsErrRead              = "read error"
+	tmdsErrParse             = "parse error"
+	tmdsErrMissingContainers = "missing Containers"
+	tmdsErrMissingLimits     = "missing Limits"
+	tmdsErrTooLarge          = "response too large"
+	tmdsErrRequestBuild      = "request build error"
+)
+
+// TMDS endpoint names used in tmdsFetchInfo.
+const (
+	tmdsEndpointTask      = "task"
+	tmdsEndpointContainer = "container"
+)
+
+// tmdsCallStats records how fetching one TMDS endpoint went.
+type tmdsCallStats struct {
+	endpoint string
+	attempts int
+	elapsed  time.Duration
+	failed   bool
+	// incomplete is set when the fetch failed but its last object was still
+	// used (only /task does this: its task fields without Containers).
+	incomplete   bool
+	stopReason   string
+	errorClasses []string
+}
+
+// entry returns the tmdsFetchInfo entry for this endpoint. outcome is "ok"
+// (first attempt succeeded), "recovered" (succeeded after a retry),
+// "incomplete" (failed, but part of the data was used) or "failed" (no data
+// used). stopReason, written only for "incomplete" and "failed", says why the
+// retries stopped. The entry holds only short fixed strings and numbers (no
+// response bodies or URIs), so it keeps the node metadata small. Its values use
+// types that structpb can convert.
+func (s tmdsCallStats) entry() map[string]interface{} {
+	outcome := "ok"
+	switch {
+	case s.failed && s.incomplete:
+		outcome = "incomplete"
+	case s.failed:
+		outcome = "failed"
+	case s.attempts > 1:
+		outcome = "recovered"
+	}
+	errorClasses := make([]interface{}, 0, len(s.errorClasses))
+	for _, class := range s.errorClasses {
+		errorClasses = append(errorClasses, class)
+	}
+	entry := map[string]interface{}{
+		"endpoint":   s.endpoint,
+		"outcome":    outcome,
+		"attempts":   s.attempts,
+		"durationMs": s.elapsed.Milliseconds(),
+		"errors":     errorClasses,
+	}
+	if s.failed {
+		entry["stopReason"] = s.stopReason
+	}
+	return entry
+}
+
+// tmdsAttemptError is an error from one TMDS attempt, with a short class for
+// tmdsFetchInfo. Its message is the wrapped error's, so logs are unchanged.
+type tmdsAttemptError struct {
+	class string
+	err   error
+}
+
+func (e *tmdsAttemptError) Error() string { return e.err.Error() }
+func (e *tmdsAttemptError) Unwrap() error { return e.err }
+
+// isTimeout reports whether err is a context deadline or a network timeout.
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
+
+// tmdsErrorClass returns the short class of an attempt error for tmdsFetchInfo.
+func tmdsErrorClass(err error) string {
+	var attemptErr *tmdsAttemptError
+	if errors.As(err, &attemptErr) {
+		return attemptErr.class
+	}
+	switch {
+	case isTimeout(err):
+		return tmdsErrTimeout
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return tmdsErrConnRefused
+	case errors.Is(err, syscall.ECONNRESET):
+		return tmdsErrConnReset
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return tmdsErrConnClosed
+	default:
+		return tmdsErrTransport
 	}
 }
 
@@ -405,12 +519,12 @@ func isRetryableStatus(status int) bool {
 
 // fetchTmdsObject makes one GET request to uri and decodes the body as a JSON
 // object. On failure it also reports whether a retry may succeed.
-func fetchTmdsObject(ctx context.Context, uri string) (map[string]interface{}, bool, error) {
-	attemptCtx, cancel := context.WithTimeout(ctx, tmdsAttemptTimeout)
+func fetchTmdsObject(uri string) (map[string]interface{}, bool, error) {
+	attemptCtx, cancel := context.WithTimeout(context.Background(), tmdsAttemptTimeout)
 	defer cancel()
 	request, err := client.CreateStandardAgentHttpRequest(http.MethodGet, uri, nil)
 	if err != nil {
-		return nil, false, err
+		return nil, false, &tmdsAttemptError{class: tmdsErrRequestBuild, err: err}
 	}
 	response, err := tmdsHttpClient.Do(request.WithContext(attemptCtx))
 	if err != nil {
@@ -421,22 +535,31 @@ func fetchTmdsObject(ctx context.Context, uri string) (map[string]interface{}, b
 	// from one that is larger.
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxTmdsBodyBytes+1))
 	if err != nil {
-		return nil, true, fmt.Errorf("unable to read response: %v", err)
+		// The body read can fail the same ways as the request (the attempt
+		// deadline expires, or TMDS resets or closes the connection), so classify
+		// it the same way. Only an error with no known class is a "read error".
+		class := tmdsErrorClass(err)
+		if class == tmdsErrTransport {
+			class = tmdsErrRead
+		}
+		return nil, true, &tmdsAttemptError{class: class, err: fmt.Errorf("unable to read response: %w", err)}
 	}
 	if response.StatusCode != http.StatusOK {
-		return nil, isRetryableStatus(response.StatusCode),
-			fmt.Errorf("status %d, body: %q", response.StatusCode, truncateForLog(responseBody))
+		return nil, isRetryableStatus(response.StatusCode), &tmdsAttemptError{
+			class: fmt.Sprintf(tmdsErrStatusFormat, response.StatusCode),
+			err:   fmt.Errorf("status %d, body: %q", response.StatusCode, truncateForLog(responseBody)),
+		}
 	}
 	if len(responseBody) > maxTmdsBodyBytes {
 		// A retry returns the same body, so do not retry.
-		return nil, false, fmt.Errorf("response too large (over %d bytes)", maxTmdsBodyBytes)
+		return nil, false, &tmdsAttemptError{class: tmdsErrTooLarge, err: fmt.Errorf("response too large (over %d bytes)", maxTmdsBodyBytes)}
 	}
 	var metadataMap map[string]interface{}
 	if err := json.Unmarshal(responseBody, &metadataMap); err != nil {
-		return nil, true, fmt.Errorf("unable to parse response: %v, body: %q", err, truncateForLog(responseBody))
+		return nil, true, &tmdsAttemptError{class: tmdsErrParse, err: fmt.Errorf("unable to parse response: %v, body: %q", err, truncateForLog(responseBody))}
 	}
 	if metadataMap == nil {
-		return nil, true, errors.New("response body is JSON null")
+		return nil, true, &tmdsAttemptError{class: tmdsErrParse, err: errors.New("response body is JSON null")}
 	}
 	return metadataMap, true, nil
 }
