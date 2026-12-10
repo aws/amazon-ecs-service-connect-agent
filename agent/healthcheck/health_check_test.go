@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,4 +366,227 @@ func TestComputeManagementServerConnectionStatus_EnvoyConnected(t *testing.T) {
 
 	assert.Equal(t, "CONNECTED", healthStatus.ManagementServerConnectionStatus)
 	assert.True(t, healthStatus.ManagementServerDisconnectedTimestamp == nil)
+}
+
+func TestComputeHealthCheck_EnvoyLive_NoStatsYet_DoesNotPanic(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "0")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+	agentStartTime := time.Now()
+
+	// '/ready' reported LIVE, but no '/stats' call has succeeded yet: only the initial state is set.
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, agentStartTime)
+	healthStatus.EnvoyState = "LIVE"
+
+	assert.NotPanics(t, func() { healthStatus.computeHealthCheck(agentConfig) })
+
+	// Not yet connected since agent start, so the HC_DISCONNECTED_TIMEOUT_S grace period applies.
+	assert.Equal(t, "HEALTHY", healthStatus.HealthStatus)
+	assert.Equal(t, "NOT_CONNECTED", healthStatus.ManagementServerConnectionStatus)
+	assert.Equal(t, agentStartTime, *healthStatus.ManagementServerDisconnectedTimestamp)
+}
+
+func TestInitialize_SetsValidStartingState(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "0")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+	agentStartTime := time.Now()
+
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, agentStartTime)
+	assert.Equal(t, NOT_INITIALIZED, healthStatus.EnvoyReadinessState)
+	assert.Equal(t, "NOT_CONNECTED", healthStatus.ManagementServerConnectionStatus)
+	assert.Equal(t, agentStartTime, *healthStatus.ManagementServerDisconnectedTimestamp)
+
+	// The first '/stats' showing a connection clears the starting disconnect time.
+	healthStatus.computeManagementServerConnectionStatus(
+		`{ "stats": [ { "name": "control_plane.connected_state", "value": 1 } ] }`)
+	assert.Equal(t, "CONNECTED", healthStatus.ManagementServerConnectionStatus)
+	assert.Nil(t, healthStatus.ManagementServerDisconnectedTimestamp)
+}
+
+func TestInitialize_RelayMode_LeavesConnectionStateUnset(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "1")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, time.Now())
+	assert.Equal(t, NOT_INITIALIZED, healthStatus.EnvoyReadinessState)
+	assert.Equal(t, "", healthStatus.ManagementServerConnectionStatus)
+	assert.Nil(t, healthStatus.ManagementServerDisconnectedTimestamp)
+}
+
+func TestComputeHealthStatus_ReadyLiveStatsUnreachable_DoesNotPanic(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "0")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+
+	readySrv := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {
+		fmt.Fprintln(res, "LIVE")
+	}))
+	defer readySrv.Close()
+
+	// A server that is already closed, so the '/stats' call fails
+	statsSrv := httptest.NewServer(http.HandlerFunc(func(res http.ResponseWriter, req *http.Request) {}))
+	statsUrl := statsSrv.URL + "/stats"
+	statsSrv.Close()
+
+	var pollData EnvoyEndpointHttpData
+	pollData.client = &http.Client{Timeout: healthCheckHttpClientTimeout}
+	pollData.readyReq, _ = http.NewRequest(http.MethodGet, readySrv.URL+"/ready", nil)
+	pollData.statsReq, _ = http.NewRequest(http.MethodGet, statsUrl, nil)
+	pollData.agentStartTime = time.Now()
+
+	var messageSources messagesources.MessageSources
+	messageSources.SetupChannels()
+
+	var healthStatus HealthStatus
+	healthStatus.initialize(agentConfig, pollData.agentStartTime)
+
+	assert.NotPanics(t, func() { healthStatus.computeHealthStatus(&pollData, &messageSources, agentConfig) })
+	assert.Equal(t, "LIVE", healthStatus.EnvoyState)
+	assert.Equal(t, "HEALTHY", healthStatus.HealthStatus)
+}
+
+func TestHealthCheckPollSchedule_Disabled(t *testing.T) {
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+	jitter := 20 * time.Millisecond
+	start := time.Now()
+
+	schedule := newHealthCheckPollSchedule(agentConfig, jitter, start)
+
+	assert.False(t, schedule.inStartupPhase)
+	assert.Equal(t, agentConfig.HcPollInterval+jitter, schedule.currentInterval())
+	assert.False(t, schedule.update("PRE_INITIALIZING", start.Add(time.Second)))
+	assert.False(t, schedule.update(LIVE, start.Add(2*time.Second)))
+	assert.Equal(t, agentConfig.HcPollInterval+jitter, schedule.currentInterval())
+}
+
+func TestHealthCheckPollSchedule_SwitchesWhenEnvoyIsLive(t *testing.T) {
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "200")
+	defer os.Unsetenv("HC_STARTUP_POLL_INTERVAL_MS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+	jitter := 20 * time.Millisecond
+	start := time.Now()
+
+	schedule := newHealthCheckPollSchedule(agentConfig, jitter, start)
+
+	assert.True(t, schedule.inStartupPhase)
+	assert.Equal(t, 200*time.Millisecond, schedule.currentInterval())
+
+	// Not LIVE yet: stay in the startup phase
+	assert.False(t, schedule.update("PRE_INITIALIZING", start.Add(time.Second)))
+	assert.False(t, schedule.update("UNREACHABLE", start.Add(2*time.Second)))
+	assert.Equal(t, 200*time.Millisecond, schedule.currentInterval())
+
+	// First LIVE ends the startup phase
+	assert.True(t, schedule.update(LIVE, start.Add(3*time.Second)))
+	assert.False(t, schedule.inStartupPhase)
+	assert.Equal(t, agentConfig.HcPollInterval+jitter, schedule.currentInterval())
+
+	// The startup phase never starts again, even if Envoy stops being LIVE
+	assert.False(t, schedule.update("UNREACHABLE", start.Add(4*time.Second)))
+	assert.False(t, schedule.update(LIVE, start.Add(5*time.Second)))
+	assert.Equal(t, agentConfig.HcPollInterval+jitter, schedule.currentInterval())
+}
+
+func TestHealthCheckPollSchedule_SwitchesAtMaxDuration(t *testing.T) {
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "500")
+	os.Setenv("HC_STARTUP_POLL_MAX_DURATION_S", "30")
+	defer os.Unsetenv("HC_STARTUP_POLL_INTERVAL_MS")
+	defer os.Unsetenv("HC_STARTUP_POLL_MAX_DURATION_S")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+	jitter := 20 * time.Millisecond
+	start := time.Now()
+
+	schedule := newHealthCheckPollSchedule(agentConfig, jitter, start)
+	assert.Equal(t, 500*time.Millisecond, schedule.currentInterval())
+
+	assert.False(t, schedule.update("PRE_INITIALIZING", start.Add(29*time.Second)))
+	assert.Equal(t, 500*time.Millisecond, schedule.currentInterval())
+
+	assert.True(t, schedule.update("PRE_INITIALIZING", start.Add(30*time.Second)))
+	assert.Equal(t, agentConfig.HcPollInterval+jitter, schedule.currentInterval())
+}
+
+func TestPollEnvoyHealth_StartupPhaseThenSteadyInterval(t *testing.T) {
+	os.Setenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS", "0")
+	os.Setenv("HC_POLL_INTERVAL_MS", "2000")
+	os.Setenv("HC_STARTUP_POLL_INTERVAL_MS", "100")
+	defer os.Unsetenv("APPNET_ENABLE_RELAY_MODE_FOR_XDS")
+	defer os.Unsetenv("HC_POLL_INTERVAL_MS")
+	defer os.Unsetenv("HC_STARTUP_POLL_INTERVAL_MS")
+	var agentConfig config.AgentConfig
+	agentConfig.SetDefaults()
+
+	// Envoy reports LIVE from the 3rd '/ready' call
+	const liveFromCall = 3
+	readyCalls := make(chan struct{}, 100)
+	var readyCount atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ready", func(res http.ResponseWriter, req *http.Request) {
+		count := readyCount.Add(1)
+		readyCalls <- struct{}{}
+		if count >= liveFromCall {
+			fmt.Fprintln(res, "LIVE")
+			return
+		}
+		res.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprintln(res, "PRE_INITIALIZING")
+	})
+	mux.HandleFunc("/stats", func(res http.ResponseWriter, req *http.Request) {
+		fmt.Fprintln(res, `{ "stats": [ { "name": "control_plane.connected_state", "value": 1 } ] }`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var pollData EnvoyEndpointHttpData
+	pollData.client = &http.Client{Timeout: healthCheckHttpClientTimeout}
+	pollData.readyReq, _ = http.NewRequest(http.MethodGet, srv.URL+"/ready", nil)
+	pollData.statsReq, _ = http.NewRequest(http.MethodGet, srv.URL+"/stats", nil)
+	pollData.agentStartTime = time.Now()
+
+	var messageSources messagesources.MessageSources
+	messageSources.SetupChannels()
+
+	var healthStatus HealthStatus
+	healthStatus.EnvoyReadinessState = NOT_INITIALIZED
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		healthStatus.pollEnvoyHealth(&pollData, agentConfig, &messageSources, stop)
+		close(done)
+	}()
+
+	// The startup phase polls every 100ms, so LIVE is reached well before the 2s steady interval.
+	for i := 0; i < liveFromCall; i++ {
+		select {
+		case <-readyCalls:
+		case <-time.After(time.Second):
+			assert.FailNow(t, "startup phase did not poll Envoy at the startup interval")
+		}
+	}
+	assert.Less(t, time.Since(start), time.Second)
+
+	// After LIVE the loop switches to the 2s steady interval: no more polls within the next 1.5s.
+	select {
+	case <-readyCalls:
+		assert.Fail(t, "health check kept polling at the startup interval after Envoy was LIVE")
+	case <-time.After(1500 * time.Millisecond):
+	}
+
+	close(stop)
+	<-done
+	assert.Equal(t, "HEALTHY", healthStatus.HealthStatus)
 }

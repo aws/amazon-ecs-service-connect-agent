@@ -108,6 +108,17 @@ const (
 	HC_DISCONNECTED_TIMEOUT_S_MIN     = 3600
 	HC_DISCONNECTED_TIMEOUT_S_MAX     = 604800
 
+	// Optional health check startup phase. While it is enabled, the agent polls Envoy at
+	// HC_STARTUP_POLL_INTERVAL_MS until Envoy first reports LIVE or HC_STARTUP_POLL_MAX_DURATION_S
+	// has passed, whichever comes first, and then polls at HC_POLL_INTERVAL_MS.
+	// A startup interval of 0 disables the startup phase.
+	HC_STARTUP_POLL_INTERVAL_MS_DEFAULT    = 0
+	HC_STARTUP_POLL_INTERVAL_MS_MIN        = 100
+	HC_STARTUP_POLL_INTERVAL_MS_MAX        = 2000
+	HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT = 60
+	HC_STARTUP_POLL_MAX_DURATION_S_MIN     = 1
+	HC_STARTUP_POLL_MAX_DURATION_S_MAX     = 300
+
 	// ECS stopTimeout is 30sec by default and can be set to maximum 120sec
 	LISTENER_DRAIN_WAIT_TIME_SEC_DEFAULT = 20
 	LISTENER_DRAIN_WAIT_TIME_SEC_MIN     = 5
@@ -174,11 +185,13 @@ type AgentConfig struct {
 	RelayBufferLimitBytes      int
 
 	// Poll intervals
-	PidPollInterval       time.Duration
-	HcPollInterval        time.Duration
-	HcDisconnectedTimeout time.Duration
-	ListenerDrainWaitTime time.Duration
-	StopProcessWaitTime   time.Duration
+	PidPollInterval          time.Duration
+	HcPollInterval           time.Duration
+	HcStartupPollInterval    time.Duration
+	HcStartupPollMaxDuration time.Duration
+	HcDisconnectedTimeout    time.Duration
+	ListenerDrainWaitTime    time.Duration
+	StopProcessWaitTime      time.Duration
 
 	// fields that are not controllable by the user
 	OutputFileDescriptors []uintptr
@@ -381,6 +394,22 @@ func validateTimers(config *AgentConfig) {
 		config.ListenerDrainWaitTime = LISTENER_DRAIN_WAIT_TIME_SEC_DEFAULT * time.Second
 	}
 
+	// 0 disables the startup phase; any other value must be within range.
+	if config.HcStartupPollInterval != 0 &&
+		(config.HcStartupPollInterval < HC_STARTUP_POLL_INTERVAL_MS_MIN*time.Millisecond ||
+			config.HcStartupPollInterval > HC_STARTUP_POLL_INTERVAL_MS_MAX*time.Millisecond) {
+		log.Warnf("HC_STARTUP_POLL_INTERVAL_MS must be 0 (disabled) or between %dms and %dms, setting it to %dms as a default",
+			HC_STARTUP_POLL_INTERVAL_MS_MIN, HC_STARTUP_POLL_INTERVAL_MS_MAX, HC_STARTUP_POLL_INTERVAL_MS_DEFAULT)
+		config.HcStartupPollInterval = HC_STARTUP_POLL_INTERVAL_MS_DEFAULT * time.Millisecond
+	}
+
+	if config.HcStartupPollMaxDuration < HC_STARTUP_POLL_MAX_DURATION_S_MIN*time.Second ||
+		config.HcStartupPollMaxDuration > HC_STARTUP_POLL_MAX_DURATION_S_MAX*time.Second {
+		log.Warnf("HC_STARTUP_POLL_MAX_DURATION_S must be between %ds and %ds, setting it to %ds as a default",
+			HC_STARTUP_POLL_MAX_DURATION_S_MIN, HC_STARTUP_POLL_MAX_DURATION_S_MAX, HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT)
+		config.HcStartupPollMaxDuration = HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT * time.Second
+	}
+
 	config.StopProcessWaitTime = config.ListenerDrainWaitTime + PID_STOP_DELAY_SEC*time.Second
 }
 
@@ -525,6 +554,10 @@ func (config *AgentConfig) SetDefaults() {
 	config.PidPollInterval = time.Duration(
 		getEnvValueAsInt("PID_POLL_INTERVAL_MS", PID_POLL_INTERVAL_MS_DEFAULT)) * time.Millisecond
 	config.HcPollInterval = getHcPollInterval()
+	config.HcStartupPollInterval = time.Duration(
+		getEnvValueAsInt("HC_STARTUP_POLL_INTERVAL_MS", HC_STARTUP_POLL_INTERVAL_MS_DEFAULT)) * time.Millisecond
+	config.HcStartupPollMaxDuration = time.Duration(
+		getEnvValueAsInt("HC_STARTUP_POLL_MAX_DURATION_S", HC_STARTUP_POLL_MAX_DURATION_S_DEFAULT)) * time.Second
 	config.ListenerDrainWaitTime = time.Duration(
 		getEnvValueAsInt("LISTENER_DRAIN_WAIT_TIME_S", LISTENER_DRAIN_WAIT_TIME_SEC_DEFAULT)) * time.Second
 	config.HcDisconnectedTimeout = time.Duration(
