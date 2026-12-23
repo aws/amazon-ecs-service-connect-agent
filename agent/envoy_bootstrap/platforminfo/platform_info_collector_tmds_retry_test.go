@@ -32,11 +32,11 @@ var productionTaskRetry, productionContainerRetry tmdsRetryPolicy
 
 // TestMain shortens the TMDS retry backoffs for every test in the package, so
 // tests that reach TMDS without newFakeTmds (and its fast settings) do not wait
-// out the production backoffs. Attempt counts and budgets are unchanged.
+// out the production backoffs. Attempt counts are unchanged.
 func TestMain(m *testing.M) {
 	productionTaskRetry, productionContainerRetry = tmdsTaskRetry, tmdsContainerRetry
-	tmdsTaskRetry = tmdsRetryPolicy{backoffs: shortBackoffs(len(tmdsTaskRetry.backoffs)), budget: tmdsTaskRetry.budget}
-	tmdsContainerRetry = tmdsRetryPolicy{backoffs: shortBackoffs(len(tmdsContainerRetry.backoffs)), budget: tmdsContainerRetry.budget}
+	tmdsTaskRetry = tmdsRetryPolicy{backoffs: shortBackoffs(len(tmdsTaskRetry.backoffs))}
+	tmdsContainerRetry = tmdsRetryPolicy{backoffs: shortBackoffs(len(tmdsContainerRetry.backoffs))}
 	os.Exit(m.Run())
 }
 
@@ -48,27 +48,26 @@ func shortBackoffs(n int) []time.Duration {
 	return backoffs
 }
 
-// The production budgets give every attempt its full timeout: /task gets 3
-// attempts in 6.5s and the container endpoint 2 attempts in 4.1s.
-func TestTmdsRetry_ProductionPoliciesFitEveryAttempt(t *testing.T) {
+// With the production policies, a hung TMDS costs at most 6.5s for /task
+// (3 attempts) and 4.1s for the container endpoint (2 attempts).
+func TestTmdsRetry_ProductionPoliciesWorstCase(t *testing.T) {
 	assert.Equal(t, 2*time.Second, defaultTmdsAttemptTimeout)
 	for _, tc := range []struct {
-		name     string
-		policy   tmdsRetryPolicy
-		attempts int
-		budget   time.Duration
+		name      string
+		policy    tmdsRetryPolicy
+		attempts  int
+		worstCase time.Duration
 	}{
 		{"task", productionTaskRetry, 3, 6500 * time.Millisecond},
 		{"container", productionContainerRetry, 2, 4100 * time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.attempts, len(tc.policy.backoffs)+1)
-			assert.Equal(t, tc.budget, tc.policy.budget)
-			fullTime := time.Duration(tc.attempts) * defaultTmdsAttemptTimeout
+			worstCase := time.Duration(tc.attempts) * defaultTmdsAttemptTimeout
 			for _, backoff := range tc.policy.backoffs {
-				fullTime += backoff
+				worstCase += backoff
 			}
-			assert.GreaterOrEqual(t, tc.policy.budget, fullTime, "the budget must not shorten the last attempt")
+			assert.Equal(t, tc.worstCase, worstCase)
 		})
 	}
 }
@@ -234,30 +233,6 @@ func TestTmdsRetry_HungEndpointTimesOut(t *testing.T) {
 	assert.Equal(t, len(tmdsContainerRetry.backoffs)+1, containerCalls, "each attempt times out and the next one runs")
 	assert.NotContains(t, ecsInfo(t, mapping), ecsEnvoyContainerCpuLimit)
 	assert.Equal(t, "IPv4_ONLY", mapping[supportedIPFamiliesKey])
-}
-
-// The total time spent on one TMDS endpoint is capped by the policy budget, even
-// when the attempts and backoffs would add up to more.
-// The test checks the attempt count and the log, not the elapsed time, so a
-// loaded CI host does not fail it.
-func TestTmdsRetry_CallBudgetCapsTotalTime(t *testing.T) {
-	hung := tmdsResponse{status: http.StatusOK, body: envoyContainerBody, delay: hungFor}
-	f := newFakeTmds(t, []tmdsResponse{ok(awsvpcTaskIPv4Body)}, []tmdsResponse{hung})
-	// After newFakeTmds, which installs the default fast test settings. 4 attempts
-	// of 100ms plus 3 backoffs of 50ms need 550ms; the 250ms budget allows 2.
-	backoffs := []time.Duration{50 * time.Millisecond, 50 * time.Millisecond, 50 * time.Millisecond}
-	setTmdsRetryForTest(t, 100*time.Millisecond, backoffs, 250*time.Millisecond)
-
-	var buf bytes.Buffer
-	captureLogs(t, &buf)
-
-	start := time.Now()
-	runEcsPlatform(t, f)
-	assert.Less(t, time.Since(start), 5*time.Second, "backstop only")
-
-	_, containerCalls, _ := f.counts()
-	assert.Less(t, containerCalls, len(backoffs)+1, "the budget stops the attempts before all of them run")
-	assert.Contains(t, buf.String(), "time budget used")
 }
 
 // Failed attempts log the status code and the (truncated) body, so the cause

@@ -482,6 +482,7 @@ func TestBuildEcsPlatformMap(t *testing.T) {
 	ecsPlatformMap := platformMap["ecsPlatformInfo"].(map[string]interface{})
 	assert.NotNil(t, ecsPlatformMap)
 	assert.Equal(t, 5, len(ecsPlatformMap))
+	assert.Contains(t, *md, diagnosticNamespace)
 	assert.NotNil(t, ecsPlatformMap["ecsLaunchType"])
 	assert.Equal(t, "AWS_ECS_FARGATE", ecsPlatformMap["ecsLaunchType"])
 	assert.NotNil(t, ecsPlatformMap["ecsClusterArn"])

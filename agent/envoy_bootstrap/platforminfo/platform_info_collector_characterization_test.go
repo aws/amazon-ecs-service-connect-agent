@@ -98,7 +98,7 @@ func newFakeTmds(t *testing.T, task []tmdsResponse, container []tmdsResponse) *f
 // /v4/... path) and the task endpoint at containerPath + "/task".
 func newFakeTmdsAt(t *testing.T, containerPath string, task []tmdsResponse, container []tmdsResponse) *fakeTmds {
 	// Keep retries fast in tests; individual tests can override after this call.
-	setTmdsRetryForTest(t, 150*time.Millisecond, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}, 2*time.Second)
+	setTmdsRetryForTest(t, 150*time.Millisecond, []time.Duration{5 * time.Millisecond, 5 * time.Millisecond})
 	f := &fakeTmds{containerPath: containerPath, task: task, container: container}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
 	t.Cleanup(f.srv.Close)
@@ -138,9 +138,9 @@ func (f *fakeTmds) handle(w http.ResponseWriter, r *http.Request) {
 
 // setTmdsRetryForTest overrides the TMDS retry settings of both endpoints for
 // the duration of t.
-func setTmdsRetryForTest(t *testing.T, attemptTimeout time.Duration, backoffs []time.Duration, callBudget time.Duration) {
+func setTmdsRetryForTest(t *testing.T, attemptTimeout time.Duration, backoffs []time.Duration) {
 	oldTimeout, oldTask, oldContainer := tmdsAttemptTimeout, tmdsTaskRetry, tmdsContainerRetry
-	policy := tmdsRetryPolicy{backoffs: backoffs, budget: callBudget}
+	policy := tmdsRetryPolicy{backoffs: backoffs}
 	tmdsAttemptTimeout, tmdsTaskRetry, tmdsContainerRetry = attemptTimeout, policy, policy
 	t.Cleanup(func() { tmdsAttemptTimeout, tmdsTaskRetry, tmdsContainerRetry = oldTimeout, oldTask, oldContainer })
 }
@@ -328,7 +328,7 @@ func TestBuildMetadataForEcsPlatform_SlowButFiniteResponseIsUsed(t *testing.T) {
 		[]tmdsResponse{{status: http.StatusOK, body: envoyContainerBody, delay: 300 * time.Millisecond}},
 	)
 	// Use the production attempt timeout for this test.
-	setTmdsRetryForTest(t, defaultTmdsAttemptTimeout, tmdsTaskRetry.backoffs, 2*time.Second)
+	setTmdsRetryForTest(t, defaultTmdsAttemptTimeout, tmdsTaskRetry.backoffs)
 	assert.Greater(t, defaultTmdsAttemptTimeout, 300*time.Millisecond)
 	mapping := runEcsPlatform(t, f)
 	assert.Equal(t, "2", ecsInfo(t, mapping)[ecsEnvoyContainerCpuLimit])
@@ -522,7 +522,8 @@ func TestGetEcsEnvoyContainerMetadata_ConnectionError(t *testing.T) {
 // supportedIPFamiliesFromUri fetches /task the way buildMetadataForEcsPlatform does
 // and derives supportedIPFamilies from it.
 func supportedIPFamiliesFromUri(uri string) string {
-	return supportedIPFamiliesFromTaskMetadata(getEcsContainerMetadata(uri, map[string]interface{}{}))
+	taskMetadata, _ := getEcsContainerMetadata(uri, map[string]interface{}{})
+	return supportedIPFamiliesFromTaskMetadata(taskMetadata)
 }
 
 func supportedIPFamiliesFor(t *testing.T, taskBody string) string {
